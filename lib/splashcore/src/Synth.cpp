@@ -122,14 +122,19 @@ void Synth::startBubble(float vol, float size01) {
   v->on = true;
   v->prio = 0;
   v->wave = Wave::Bubble;
-  // 泡は小さいほど高い（ミナールトの式: f ∝ 1/半径）。鳴りながら高さが上がる
-  float f = 380.0f + (1.0f - size01) * 1400.0f + rnd() * 200.0f;
+  // 泡の音は van den Doel (2005)「Physically based models for liquid sounds」に合わせる:
+  //  高さ f = 3/半径（ミナールト）。水の跳ねで出る泡は 1〜3mm が多いので 1〜3.5kHz が中心、大きい泡はまれ。
+  //  減衰 d = 0.043 f + 0.0014 f^1.5 [1/s]（1kHz で時定数 ~11ms、3kHz で ~3ms。すぐ消える「ぷちっ」）。
+  //  高さの上がり方は d の 0.1 倍（ξ）。0.1.0 は時定数 25〜65ms・380Hz〜で 0.3 秒ほど鳴り、「ポヨポヨ」に聞こえた。
+  const float sz = size01 * size01 * size01;           // 小さい泡ほど多い
+  const float f = 1000.0f + (1.0f - sz) * 2500.0f + rnd() * 300.0f;
+  const float d = 0.043f * f + 0.0014f * f * sqrtf(f);
   v->inc = f * invSr_;
-  v->incMul = powf(6.0f + rnd() * 6.0f, invSr_);
+  v->incMul = expf(0.1f * d * invSr_);
   v->peak = vol;
   v->amp = vol;
-  v->ampMul = decayMul(0.025f + size01 * 0.04f, (float)sr_);
-  v->attackLen = sr_ / 1000;
+  v->ampMul = expf(-d * invSr_);
+  v->attackLen = sr_ / 2000;
 }
 
 void Synth::startNoiseBurst(float vol, float decay, float cutoff, float sweep) {
@@ -197,7 +202,7 @@ void Synth::render(int16_t* out, int n) {
   // 流れに応じた泡（ちゃぷちゃぷ）。ブロック単位で決める
   water_ += (target - water_) * 0.15f;
   if (waterOn && water_ > 0.03f) {
-    bubbleAcc_ += water_ * water_ * 60.0f * n * invSr_;  // 強い流れで 1 秒に最大 60 個
+    bubbleAcc_ += water_ * water_ * 35.0f * n * invSr_;  // 強い流れで 1 秒に最大 35 個（主役は雑音の「じゃばじゃば」。泡は粒立ち）
     while (bubbleAcc_ >= 1.0f) {
       bubbleAcc_ -= 1.0f;
       startBubble(0.04f + 0.18f * water_ * rnd(), rnd());

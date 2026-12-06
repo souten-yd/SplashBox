@@ -442,7 +442,7 @@ void World::substep() {
       splashCool_ = 8;
     } else if (sp > 0.15f && bubbleCool_ <= 0 && listener_.bubble) {
       listener_.bubble(listener_.ctx, clampf(sp, 0, 1));
-      bubbleCool_ = 3;
+      bubbleCool_ = 5;
     }
   } else {
     flow_ *= 0.85f;

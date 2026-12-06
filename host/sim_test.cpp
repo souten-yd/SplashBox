@@ -141,8 +141,14 @@ static void testContainer(bool round) {
   CHECK(B.y < M.y, "風船が金属より下");
   if (g_png) writePpm(w, round ? "host/build/round_rest.ppm" : "host/build/rect_rest.ppm");
 
-  // 静かなときの流れ
+  // 静かなときの流れと、静かなときに鳴る泡の数（実機で「止まっているのにポヨポヨ鳴る」と言われた 2026-12-06）
   float quiet = w.flow();
+  cnt = Counter();
+  w.dbgMaxSplash = 0;
+  for (int s = 0; s < 120; ++s) w.substep();
+  const int quietEv = cnt.bubbles + cnt.splashes;
+  printf("  静かに 2 秒: 泡 %d 回・跳ね %d 回（跳ねの値の最大 %.2f）\n", cnt.bubbles, cnt.splashes, w.dbgMaxSplash);
+  CHECK(quietEv <= 2, "静かに置いているのに水の音が鳴る（2 秒で %d 回）", quietEv);
   // 振る（左右に 4Hz、2g）
   cnt = Counter();
   w.dbgMaxSplash = 0;
@@ -282,12 +288,40 @@ static void testSounds() {
   CHECK(w0 < 50 && w3 > w0 && w1 > w3 * 1.5, "水の音が流れについてこない");
 }
 
+// 泡の音は短い「ぷちっ」であること（目的: 水の音が「ポヨポヨ」に聞こえないように）。
+// 根拠: 2026-12-06 実機で「流体の音がポヨポヨ言っている」。0.1.0 の泡は 0.3 秒ほど鳴っていた。
+// 物理の目安（van den Doel 2005）では 1kHz の泡でも時定数 ~11ms。いちばん大きい泡でも 60ms で 1/30 未満へ落ちること。
+static void testBubbleShort() {
+  printf("[音] 泡の長さ\n");
+  const int sr = 32000;
+  for (int k = 0; k < 2; ++k) {
+    Synth s;
+    s.init(sr);
+    s.setVolume(1.0f);
+    s.setWaterEnabled(false);
+    s.triggerBubble(1.0f, k == 0 ? 1.0f : 0.0f);   // いちばん大きい泡・小さい泡
+    std::vector<int16_t> buf(sr / 5);
+    s.render(buf.data(), (int)buf.size());
+    int peak = 0, tail = 0;
+    const int cut = sr * 60 / 1000;
+    for (int i = 0; i < (int)buf.size(); ++i) {
+      int a = abs((int)buf[i]);
+      if (i < cut) peak = std::max(peak, a);
+      else tail = std::max(tail, a);
+    }
+    printf("  %s: 最大 %d、60ms 以降の最大 %d\n", k == 0 ? "大きい泡" : "小さい泡", peak, tail);
+    CHECK(peak > 300, "泡が鳴らない");
+    CHECK(tail * 30 < peak, "泡が長く鳴りすぎる（60ms 以降 %d / 最大 %d）", tail, peak);
+  }
+}
+
 int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i)
     if (!strcmp(argv[i], "--png")) g_png = true;
   testContainer(false);
   testContainer(true);
   testSounds();
+  testBubbleShort();
   benchmark();
   printf(g_fail ? "不合格 %d 件\n" : "合格\n", g_fail);
   return g_fail ? 1 : 0;
