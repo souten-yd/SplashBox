@@ -1,6 +1,7 @@
 // SplashBox - 描画の口の機器版（M5GFX）。App は Gfx だけを通して描く。
 #pragma once
 #include <M5Unified.h>
+#include <vector>
 #include "Gfx.h"
 
 namespace sb {
@@ -38,8 +39,32 @@ class GfxM5 : public Gfx {
   void setClip(int x, int y, int w, int h) override { d_->setClipRect(x + ox_, y + oy_, w, h); }
   void clearClip() override { d_->clearClipRect(); }
 
+  // 水と背景の区間。呼ぶ側（WaterView）が画面と描き直しの範囲の中へ切ってあるので、切り取りの確認を省いた口へつなぐ
+  void fillSpan(int x, int y, int w, int h, uint16_t c) override { d_->writeFillRectPreclipped(x + ox_, y + oy_, w, h, c); }
+
+  // おもちゃの絵の作り置き: PSRAM のスプライト（16 bit）。フレームでは pushRotateZoom で回して貼る（透過色つき・最近傍）
+  int createImage(int w, int h, const uint16_t* px) override {
+    auto* s = new (std::nothrow) M5Canvas();
+    if (!s) return -1;
+    s->setColorDepth(16);
+    s->setPsram(true);
+    if (!s->createSprite(w, h)) {
+      delete s;
+      return -1;
+    }
+    s->pushImage(0, 0, w, h, (const lgfx::rgb565_t*)px);
+    s->setPivot(w * 0.5f, h * 0.5f);
+    images_.push_back(s);
+    return (int)images_.size() - 1;
+  }
+  void drawImage(int id, float cx, float cy, float angleDeg, float zx, float zy) override {
+    if (id < 0 || id >= (int)images_.size()) return;
+    images_[id]->pushRotateZoom(d_, cx + ox_, cy + oy_, angleDeg, zx, zy, kImageKey);
+  }
+
  private:
   lgfx::LovyanGFX* d_ = nullptr;
+  std::vector<M5Canvas*> images_;
   int ox_ = 0, oy_ = 0, w_ = 0, h_ = 0;
 };
 

@@ -22,6 +22,9 @@ inline uint16_t blend565(uint16_t a, uint16_t b, uint8_t t) {
 
 enum class Align : uint8_t { Left, Center, Right };
 
+// 作り置きの画像（おもちゃ）の透過色。この色の画素は貼られない（絵の側はこの色を使わない）
+constexpr uint16_t kImageKey = 0xF81F;
+
 class Gfx {
  public:
   virtual ~Gfx() {}
@@ -39,6 +42,18 @@ class Gfx {
   // 描く範囲を絞る（その外は描かれない）
   virtual void setClip(int x, int y, int w, int h) = 0;
   virtual void clearClip() = 0;
+
+  // ---- 速く描くための口（0.2.0。機器の版が無ければふつうの描き方へ落ちる）----
+  // 範囲の中だと分かっている四角（呼ぶ側が画面と setClip の範囲へ切ってから渡す）。水と背景を行ごとの区間で塗るのに使い、
+  // 1 フレームに千回ほど呼ぶので、機器では切り取りの確認を省いた口へつなぐ
+  virtual void fillSpan(int x, int y, int w, int h, uint16_t c) { fillRect(x, y, w, h, c); }
+  // 画像を作り置く（RGB565・w×h・kImageKey は透過）。戻り値は番号（負 = 作れない）。px は呼んだあと捨ててよい。
+  // 機器では PSRAM に置く。おもちゃの絵は種類ごとに 1 回だけ描いて、フレームでは回して貼るだけにする
+  virtual int createImage(int w, int h, const uint16_t* px) { (void)w; (void)h; (void)px; return -1; }
+  // 画像の中心を (cx,cy) に置き、angleDeg（時計回り）だけ回し、横 zx・縦 zy 倍（画像の軸で）にして貼る
+  virtual void drawImage(int id, float cx, float cy, float angleDeg, float zx, float zy) {
+    (void)id; (void)cx; (void)cy; (void)angleDeg; (void)zx; (void)zy;
+  }
 };
 
 // 1 フレームで描き直した範囲（機器はここだけ画面へ送る）

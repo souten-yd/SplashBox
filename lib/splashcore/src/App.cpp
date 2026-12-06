@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "Catalog.h"
+#include "ToyArt.h"
 
 namespace sb {
 
@@ -90,6 +91,12 @@ void App::init(const Layout& lay, Platform* pf, Synth* synth) {
   L.splash = appSplash;
   L.bubble = appBubble;
   world_.setListener(L);
+  water_.init(lay.w, lay.h, lay.round, world_.interactionRadius(), world_.particleRadius());
+  for (int i = 0; i < kToyKinds; ++i) {
+    toyImg_[i] = -1;
+    knot_[i][0] = 0;
+    knot_[i][1] = 80;
+  }
 
   Settings loaded;
   if (pf_->loadSettings(&loaded, sizeof(loaded)) && loaded.version == set_.version) set_ = loaded;
@@ -119,6 +126,8 @@ void App::applySettings() {
 
 void App::toast(const char* s, uint32_t ms) {
   snprintf(toast_, sizeof(toast_), "%s", s);
+  toastKind_ = -1;
+  toastStart_ = now_;
   toastUntil_ = now_ + ms;
 }
 
@@ -371,25 +380,19 @@ void App::spawn(bool atPoint, float x, float y) {
   int slot = atPoint ? world_.spawnToyAt(kind, x, y, a) : world_.spawnToy(kind, a, b);
   if (slot < 0) return;
   synth_->triggerSpawn(kind);
+  const Toy& t = world_.toys()[slot];
+  addFx(1, t.x, t.y, toyKind(kind).color);
   if (set_.showNames) {
-    char buf[48];
-    snprintf(buf, sizeof(buf), "No.%d %s", kind + 1, toyKind(kind).name);
-    toast(buf, 1600);
+    toast(toyKind(kind).name, 1600);
+    snprintf(toastNo_, sizeof(toastNo_), "No.%d", kind + 1);
+    toastKind_ = kind;
   }
 }
 
 void App::clearToys() {
   const Toy* t = world_.toys();
-  int f = 0;
-  for (int i = 0; i < 64 && f < 12; ++i) {
-    if (!t[i].alive) continue;
-    fx_[f].on = true;
-    fx_[f].x = t[i].x;
-    fx_[f].y = t[i].y;
-    fx_[f].t = 0;
-    fx_[f].c = toyKind(t[i].kind).color;
-    ++f;
-  }
+  for (int i = 0; i < 64; ++i)
+    if (t[i].alive) addFx(0, t[i].x, t[i].y, toyKind(t[i].kind).color);
   world_.clearToys();
   synth_->triggerClear();
   toast("おかたづけ", 900);
@@ -453,6 +456,8 @@ void App::update(uint32_t nowMs, float lastFrameMs) {
   for (int i = 0; i < n; ++i) world_.substep();
   const float ms = (pf_->micros() - t0) / 1000.0f;
   physMs_ += (ms - physMs_) * 0.1f;
+  frameSub_ = n;
+  stepVisuals(n);
   // 上限を下げたときは少しずつ消す
   const int over = world_.count() - world_.limit();
   if (over > 0) world_.trim(over / 20 + 1);
@@ -473,6 +478,7 @@ void App::openMenu() {
   resetArm_ = 0;
   synth_->triggerUi(2);
   fullRedraw_ = true;
+  menuSig_ = 0;
 }
 
 void App::closeMenu() {
@@ -598,61 +604,303 @@ void App::calibCapture() {
   fullRedraw_ = true;
 }
 
+
+// ---- 見た目の小さな粒（しぶき・泡・演出）-------------------------------------------------------
+// 物理（World）の外にある、描くためだけの粒。しぶきは速くて周りに粒の少ない水の粒と、おもちゃが水へ入った所から出す。
+namespace {
+const uint16_t kWhite = rgb565(255, 255, 255);
+const uint16_t kPanel = rgb565(18, 20, 58);
+const uint16_t kPanelHi = rgb565(40, 46, 104);
+const uint16_t kInk = rgb565(34, 24, 64);
+const uint16_t kGold = rgb565(255, 214, 90);
+// あめ玉の色（ボタン・設定の枠）: 黄・水色・ピンク・みどり
+const uint16_t kCandy[4] = {rgb565(255, 206, 70), rgb565(96, 210, 255), rgb565(255, 134, 180), rgb565(140, 232, 124)};
+const uint16_t kCandyDark[4] = {rgb565(196, 124, 24), rgb565(34, 122, 204), rgb565(204, 66, 124), rgb565(62, 152, 74)};
+const float kDir6[6][2] = {{0.966f, 0.259f}, {0.259f, 0.966f}, {-0.707f, 0.707f}, {-0.966f, -0.259f}, {-0.259f, -0.966f}, {0.707f, -0.707f}};
+constexpr int kIconKind = 8;             // 帯の「おもちゃ」の絵 = ゴムのアヒル
+constexpr uint32_t kArtBudgetUs = 5000;  // 絵の作り置きに 1 フレームで使ってよい時間
+
+// 十字のきらめき（腕の長さ a、太さ t）
+void sparkle(Gfx& g, int x, int y, int a, int t, uint16_t c) {
+  g.fillRect(x - a, y - t / 2, 2 * a + 1, t, c);
+  g.fillRect(x - t / 2, y - a, t, 2 * a + 1, c);
+}
+}  // namespace
+
+uint32_t App::vrand() {
+  vseed_ ^= vseed_ << 13;
+  vseed_ ^= vseed_ >> 17;
+  vseed_ ^= vseed_ << 5;
+  return vseed_;
+}
+
+void App::addFx(int kind, float x, float y, uint16_t c) {
+  Fx* slot = &fx_[0];
+  for (auto& f : fx_) {
+    if (!f.on) { slot = &f; break; }
+    if (f.t > slot->t) slot = &f;  // 空きが無ければ、いちばん進んだものを使う
+  }
+  slot->on = true;
+  slot->kind = (uint8_t)kind;
+  slot->x = x;
+  slot->y = y;
+  slot->t = 0;
+  slot->c = c;
+}
+
+void App::addDrop(float x, float y, float vx, float vy, float life) {
+  Drop* slot = nullptr;
+  for (auto& d : drops_)
+    if (d.life <= 0) { slot = &d; break; }
+  if (!slot) slot = &drops_[vrand() & 63];
+  slot->x = x;
+  slot->y = y;
+  slot->vx = vx;
+  slot->vy = vy;
+  slot->life = slot->life0 = life;
+}
+
+void App::stepVisuals(int n) {
+  if (n <= 0) return;
+  const float s = lay_.scale, W = (float)lay_.w, H = (float)lay_.h;
+  const float h = world_.interactionRadius();
+  const float ga = 0.22f * s * kGravity[set_.gravity & 3] * n;
+  const float cx = W * 0.5f, cy = H * 0.5f, R = (W < H ? W : H) * 0.5f - 3.0f;
+  auto jit = [&]() { return (int)(vrand() & 1023) / 511.5f - 1.0f; };  // -1..1
+  for (auto& d : drops_) {
+    if (d.life <= 0) continue;
+    d.vx += gx_ * ga;
+    d.vy += gy_ * ga;
+    d.x += d.vx * n;
+    d.y += d.vy * n;
+    d.life -= n;
+    bool out = d.x < 1 || d.y < 1 || d.x > W - 2 || d.y > H - 2;
+    if (lay_.round) out = (d.x - cx) * (d.x - cx) + (d.y - cy) * (d.y - cy) > R * R;
+    // 出てすぐは水の中にいるので消さない。飛んだあと水へ戻ったら消える
+    if (out || (d.life0 - d.life > 6 && water_.waterAt((int)d.x, (int)d.y) == 2)) d.life = 0;
+  }
+  // 水の粒から: 速くて、周りに粒が少ない（密度が低い）もの
+  const int cnt = world_.count();
+  if (cnt > 0) {
+    const float* x = world_.xs();
+    const float* y = world_.ys();
+    const float* vx = world_.vxs();
+    const float* vy = world_.vys();
+    const float* rho = world_.densities();
+    const float low = world_.restDensity() * 0.55f, fast2 = 0.20f * h * 0.20f * h;
+    int emitted = 0;
+    for (int i = (int)(vrand() % 5u); i < cnt && emitted < 3; i += 5) {
+      if (rho[i] > low || vx[i] * vx[i] + vy[i] * vy[i] < fast2) continue;
+      addDrop(x[i] + jit() * 0.3f * h, y[i] + jit() * 0.3f * h, vx[i] * 1.05f + jit() * 0.08f * h, vy[i] * 1.05f + jit() * 0.08f * h,
+              (float)(14 + (vrand() % 18u)));
+      ++emitted;
+    }
+  }
+  // おもちゃが水へ入った瞬間: 水面から上へ跳ねる
+  float ux = -gx_, uy = -gy_;
+  const float gl = sqrtf(ux * ux + uy * uy);
+  if (gl < 0.2f) { ux = 0; uy = -1; }
+  else { ux /= gl; uy /= gl; }
+  const Toy* t = world_.toys();
+  for (int i = 0; i < 64; ++i) {
+    const float wet = t[i].alive ? t[i].wet : 0;
+    if (t[i].alive && prevWet_[i] < 0.10f && wet >= 0.10f) {
+      const float sp = sqrtf(t[i].vx * t[i].vx + t[i].vy * t[i].vy);
+      if (sp > 0.8f * s) {
+        int k = 4 + (int)(sp / s * 1.5f);
+        if (k > 10) k = 10;
+        const float pw = sp / (2.0f * s) > 1.5f ? 1.5f : sp / (2.0f * s);
+        for (int j = 0; j < k; ++j) {
+          const float a = jit(), up = (1.2f + (vrand() & 255) / 255.0f * 1.8f) * s * pw;
+          addDrop(t[i].x - uy * a * t[i].r, t[i].y + ux * a * t[i].r, ux * up - uy * a * 1.3f * s, uy * up + ux * a * 1.3f * s,
+                  (float)(18 + (vrand() % 16u)));
+        }
+      }
+    }
+    prevWet_[i] = wet;
+  }
+}
+
+// 水の中をのぼる泡。水の場（WaterView）を見て、水面に出たら消える
+void App::stepBubbles() {
+  const int n = lay_.round ? 12 : 9;
+  const float s = lay_.scale;
+  float ux = -gx_, uy = -gy_;
+  const float gl = sqrtf(ux * ux + uy * uy);
+  if (gl < 0.2f) ux = uy = 0;
+  else { ux /= gl; uy /= gl; }
+  const int cnt = world_.count();
+  for (int i = 0; i < n; ++i) {
+    Bubble& b = bubbles_[i];
+    if (!b.on) {
+      if (cnt <= 0 || (vrand() & 15) != 0) continue;
+      const int k = (int)(vrand() % (uint32_t)cnt);
+      b.x = world_.xs()[k];
+      b.y = world_.ys()[k];
+      if (water_.waterAt((int)b.x, (int)b.y) != 2) continue;
+      b.on = true;
+      b.ph = (float)(vrand() & 255) / 255.0f;
+      b.r = (uint8_t)(1 + (vrand() % 5u) / 2u);  // 1・1・2・2・3
+      continue;
+    }
+    b.ph += 0.06f * frameSub_;
+    float tw = b.ph - (int)b.ph;  // 三角波で左右にゆれる
+    tw = tw < 0.5f ? 4.0f * tw - 1.0f : 3.0f - 4.0f * tw;
+    const float v = (0.30f + 0.12f * b.r) * s * frameSub_;
+    b.x += ux * v - uy * tw * 0.35f * s;
+    b.y += uy * v + ux * tw * 0.35f * s;
+    if (water_.waterAt((int)b.x, (int)b.y) != 2) b.on = false;
+  }
+}
+
+// ---- おもちゃの絵の作り置き ----------------------------------------------------------------
+// 画面に居る種類の絵がまだ無ければ描く。1 枚に数 ms〜数十 ms かかるので、1 フレームの持ち時間（kArtBudgetUs）ずつ
+// 行を進める。描いている間、そのおもちゃは「ぽん」と膨らむ玉で出しておく（出てくる演出の最初の数フレームに重なる）。
+void App::artWork(Gfx& g) {
+  if (&g != artGfx_) {  // 画面が替わった（PC の試験）: 作り置きは画面の側にあるので作り直す
+    artGfx_ = &g;
+    for (int i = 0; i < kToyKinds; ++i) toyImg_[i] = -1;
+  }
+  const uint32_t t0 = pf_->micros();
+  for (;;) {
+    if (artKind_ < 0) {
+      int want = -1;
+      const Toy* t = world_.toys();
+      for (int i = 0; i < 64 && want < 0; ++i)
+        if (t[i].alive && toyImg_[t[i].kind] == -1) want = t[i].kind;
+      if (want < 0 && now_ < toastUntil_ && toastKind_ >= 0 && toyImg_[toastKind_] == -1) want = toastKind_;
+      if (want < 0 && !lay_.hasKeys && toyImg_[kIconKind] == -1) want = kIconKind;
+      if (want < 0 && set_.spawnOrder == 1 && toyImg_[set_.nextKind % kToyKinds] == -1) want = set_.nextKind % kToyKinds;  // 図鑑の次
+      if (want < 0) return;
+      artSize_ = toyArtSize(toyKind(want).radius * lay_.scale);
+      artBuf_ = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)artSize_ * artSize_);
+      if (!artBuf_) { toyImg_[want] = -2; return; }
+      artKind_ = want;
+      artRow_ = 0;
+    }
+    const float r = toyKind(artKind_).radius * lay_.scale;
+    while (artRow_ < artSize_) {
+      const int y1 = artRow_ + 4 < artSize_ ? artRow_ + 4 : artSize_;
+      paintToyArt(artKind_, r, artBuf_, artSize_, artRow_, y1);
+      artRow_ = y1;
+      if (pf_->micros() - t0 > kArtBudgetUs) return;
+    }
+    const int id = g.createImage(artSize_, artSize_, artBuf_);
+    toyImg_[artKind_] = (int16_t)(id >= 0 ? id : -2);
+    float ku, kv;
+    toyArtKnot(artKind_, ku, kv);
+    knot_[artKind_][0] = (int8_t)(ku * 64.0f);
+    knot_[artKind_][1] = (int8_t)(kv * 64.0f > 127 ? 127 : kv * 64.0f);
+    free(artBuf_);
+    artBuf_ = nullptr;
+    artKind_ = -1;
+    if (pf_->micros() - t0 > kArtBudgetUs) return;
+  }
+}
+
 // ---- 描画 ----------------------------------------------------------------------------------
+// 遊びの画面は「前回と今回の中身を囲む四角」だけを描き直す。その中は WaterView が背景・水・縁を 1 画素 1 回で塗り、
+// その上におもちゃ・しぶき・演出・文字を重ねる。設定の画面は中身が変わったときだけ全面を描く。
+void App::toastRect(int& x, int& y, int& w, int& h, int& px) const {
+  px = lay_.round ? 26 : 16;
+  h = px + 12;
+  int cw = textW(toast_, px) + 6;
+  if (toastKind_ >= 0) cw += h + textW(toastNo_, px * 3 / 4);
+  w = cw + 18;
+  x = lay_.w / 2 - w / 2;
+  y = (lay_.round ? (int)(lay_.h * 0.20f) : 19) - h / 2;
+}
+
+uint32_t App::menuSignature() const {
+  uint32_t hsh = 2166136261u;
+  auto add = [&](uint32_t v) { hsh = (hsh ^ v) * 16777619u; };
+  add((uint32_t)mode_);
+  add((uint32_t)menuSel_);
+  add((uint32_t)resetArm_);
+  add((uint32_t)manualLimit());
+  const uint8_t* p = (const uint8_t*)&set_;
+  for (size_t i = 0; i < sizeof(set_); ++i) add(p[i]);
+  for (int b = 0; b < BN; ++b) add(btn_[b].down ? 1u : 0u);
+  if (mode_ != Mode::Menu) {  // 傾き合わせ: いまの重力の表示（0.02 刻み）
+    float gx, gy;
+    mapTilt(ax_, ay_, gx, gy);
+    add((uint32_t)(int)(gx * 50.0f + 500.0f));
+    add((uint32_t)(int)(gy * 50.0f + 500.0f));
+  }
+  return hsh | 1u;  // 0 は「まだ描いていない」
+}
+
 void App::render(Gfx& g) {
   const int W = lay_.w, H = lay_.h;
   if (mode_ != Mode::Play) {
+    const uint32_t sig = menuSignature();
+    if (sig == menuSig_) {  // 中身が同じなら何も描かない（機器は何も送らない）
+      dirty_ = Rect();
+      return;
+    }
+    menuSig_ = sig;
+    Rect all;
+    all.x0 = all.y0 = 0;
+    all.x1 = W - 1;
+    all.y1 = H - 1;
     g.clearClip();
-    g.fillRect(0, 0, W, H, kBg);
+    if (water_.ok()) {
+      water_.clear(now_);
+      water_.showMoon = false;
+      water_.paint(g, all);
+      water_.showMoon = true;
+    } else {
+      g.fillRect(0, 0, W, H, kBg);
+    }
     if (mode_ == Mode::Menu) drawMenu(g);
     else drawCalib(g);
-    dirty_ = Rect();
-    dirty_.x0 = dirty_.y0 = 0;
-    dirty_.x1 = W - 1;
-    dirty_.y1 = H - 1;
-    prevBox_ = dirty_;
+    dirty_ = prevBox_ = all;
     fullRedraw_ = true;  // 遊びに戻った最初のフレームは全部
     return;
   }
 
-  // 1) 今回描くものの範囲（先に求めて、前回の範囲と合わせた所だけ消して描く）
-  Rect box;
-  const float pr = world_.interactionRadius() * 0.42f;
-  const int R = (int)(pr + 1.5f);
-  {
+  artWork(g);
+  water_.build(world_, gx_, gy_, now_);
+  stepBubbles();
+
+  // 1) 今回描くものの範囲（先に求めて、前回の範囲と合わせた所だけ描き直す）
+  const float s = lay_.scale;
+  Rect box = water_.box();
+  if (!water_.ok()) {
     const float* x = world_.xs();
     const float* y = world_.ys();
-    for (int i = 0; i < world_.count(); ++i) box.add((int)x[i], (int)y[i], R + 1);
+    for (int i = 0; i < world_.count(); ++i) box.add((int)x[i], (int)y[i], (int)world_.particleRadius() + 2);
+  }
+  {
     const Toy* t = world_.toys();
     for (int i = 0; i < 64; ++i)
-      if (t[i].alive) box.add((int)t[i].x, (int)t[i].y, (int)(t[i].r * (t[i].bornFx > 0 ? 2.6f : 1.35f)) + 3);
-    for (auto& f : fx_)
-      if (f.on) box.add((int)f.x, (int)f.y, (int)(24 * lay_.scale) + 2);
+      if (t[i].alive) box.add((int)t[i].x, (int)t[i].y, (int)(t[i].r * 2.3f) + 4);  // 絵（1.5 倍）× ぽんの膨らみ・風船のひも
+    for (const auto& d : drops_)
+      if (d.life > 0) box.add((int)d.x, (int)d.y, 3);
+    for (const auto& f : fx_)
+      if (f.on) box.add((int)f.x, (int)f.y, (int)(44 * s) + 2);
   }
-  Rect hud;
-  // 文字の範囲（決まった帯）
-  const int toastY = lay_.round ? (int)(H * 0.20f) : 16;
-  const int toastPx = lay_.round ? 28 : 16;
   if (now_ < toastUntil_) {
-    int w = textW(toast_, toastPx);
-    hud.add(W / 2, toastY, 0);
-    hud.x0 = W / 2 - w / 2 - 6; hud.x1 = W / 2 + w / 2 + 6;
-    hud.y0 = toastY - toastPx; hud.y1 = toastY + toastPx;
+    int x, y, w, h, px;
+    toastRect(x, y, w, h, px);
+    Rect r;
+    r.x0 = x - 2; r.x1 = x + w + 2; r.y0 = y - (int)(10 * s) - 2; r.y1 = y + h + 2;
+    box.add(r);
   }
   if (set_.showStats) {
     const int sy = lay_.round ? (int)(H * 0.82f) : H - (lay_.hasKeys ? 10 : kZoneH + 10);
     Rect r;
-    r.x0 = lay_.round ? W / 2 - 160 : 0;
-    r.x1 = lay_.round ? W / 2 + 160 : W - 1;
+    r.x0 = lay_.round ? W / 2 - 170 : 0;
+    r.x1 = lay_.round ? W / 2 + 170 : W - 1;
     r.y0 = sy - 16;
     r.y1 = sy + 16;
-    hud.add(r);
+    box.add(r);
   }
   if (!lay_.hasKeys) {
-    Rect r; r.x0 = 0; r.x1 = W - 1; r.y0 = H - kZoneH; r.y1 = H - 1;
-    hud.add(r);  // 帯の印は毎回描く（小さい）
+    Rect r;
+    r.x0 = 0; r.x1 = W - 1; r.y0 = H - kZoneH; r.y1 = H - 1;
+    box.add(r);  // 帯の印は毎回描く（小さい）
   }
-  box.add(hud);
   Rect region = box;
   region.add(prevBox_);
   if (fullRedraw_) { region.x0 = region.y0 = 0; region.x1 = W - 1; region.y1 = H - 1; fullRedraw_ = false; }
@@ -663,225 +911,217 @@ void App::render(Gfx& g) {
   if (region.empty()) return;
 
   g.setClip(region.x0, region.y0, region.x1 - region.x0 + 1, region.y1 - region.y0 + 1);
-  g.fillRect(region.x0, region.y0, region.x1 - region.x0 + 1, region.y1 - region.y0 + 1, kBg);
-  if (lay_.round) g.drawCircle(W / 2, H / 2, W / 2 - 1, kRim);
-  Rect dummy;
-  drawWorld(g, dummy);
-  drawHud(g, dummy);
-  if (!lay_.hasKeys) drawButtonsHint(g, dummy);
+  // 2) 背景・水・丸い縁
+  if (water_.ok()) {
+    water_.paint(g, region);
+    // 速い流れの白いあわ
+    const int16_t* fm = water_.foam();
+    const int fz = lay_.round ? 3 : 2;
+    const uint16_t foamC = rgb565(206, 238, 255);
+    for (int i = 0; i < water_.foamCount(); ++i) g.fillRect(fm[i * 2] - fz / 2, fm[i * 2 + 1] - fz / 2, fz, fz, foamC);
+    // のぼる泡
+    const uint16_t bubC = rgb565(176, 228, 255);
+    for (const auto& b : bubbles_) {
+      if (!b.on) continue;
+      const int rr = lay_.round ? b.r * 2 : b.r;
+      if (rr <= 1) g.fillRect((int)b.x, (int)b.y, 2, 2, bubC);
+      else {
+        g.drawCircle((int)b.x, (int)b.y, rr, bubC);
+        g.fillRect((int)b.x - rr / 2, (int)b.y - rr / 2, rr > 3 ? 2 : 1, rr > 3 ? 2 : 1, kWhite);
+      }
+    }
+  } else {  // 場を作れなかったとき（メモリ不足）: 粒を丸で描く
+    g.fillRect(region.x0, region.y0, region.x1 - region.x0 + 1, region.y1 - region.y0 + 1, kBg);
+    const int R = (int)(world_.interactionRadius() * 0.42f + 0.5f);
+    for (int i = 0; i < world_.count(); ++i) g.fillCircle((int)world_.xs()[i], (int)world_.ys()[i], R, kWater[2]);
+  }
+  // 3) おもちゃ・しぶき・演出・文字
+  drawToys(g);
+  drawSpray(g);
+  drawFx(g);
+  drawHud(g);
+  if (!lay_.hasKeys) {
+    static const char* const kLabels[3] = {"おもちゃ", "水", "片付け"};
+    drawButtons(g, kLabels, now_ < hintUntil_, false);
+  }
   g.clearClip();
 }
 
-void App::drawWorld(Gfx& g, Rect& box) {
-  (void)box;
-  const float h = world_.interactionRadius();
-  const int R = (int)(h * 0.42f + 0.5f);
-  const float invV = 1.0f / (0.10f * h);
-  const float* x = world_.xs();
-  const float* y = world_.ys();
-  const float* vx = world_.vxs();
-  const float* vy = world_.vys();
-  const float* rho = world_.densities();
-  const float r1 = world_.restDensity() * 0.92f, r2 = world_.restDensity() * 0.60f;
-  // 色: 速さ（流れ・しぶき）と密度（水面・跳ねた粒は密度が低い）で明るくする。
-  // 暗い粒を先に、明るい粒（泡・水面）を後に描くと、白い縁と泡が上に見える
-  for (int pass = 0; pass < 2; ++pass) {
-    for (int i = 0; i < world_.count(); ++i) {
-      const float sp2 = (vx[i] * vx[i] + vy[i] * vy[i]) * invV * invV;
-      int lvl = sp2 < 1.0f ? 0 : (sp2 < 4.0f ? 1 : (sp2 < 9.0f ? 2 : (sp2 < 16.0f ? 3 : 4)));
-      if (rho[i] < r1) ++lvl;
-      if (rho[i] < r2) ++lvl;
-      if (lvl > 5) lvl = 5;
-      if ((pass == 0) != (lvl < 2)) continue;
-      g.fillCircle((int)x[i], (int)y[i], R, kWater[lvl]);
+void App::drawToys(Gfx& g) {
+  const Toy* toys = world_.toys();
+  const float s = lay_.scale;
+  const int th = lay_.round ? 2 : 1;  // 細い線・点の太さ
+  float gdx = gx_, gdy = gy_;
+  const float gl = sqrtf(gdx * gdx + gdy * gdy);
+  if (gl < 0.2f) { gdx = 0; gdy = 1; }
+  else { gdx /= gl; gdy /= gl; }
+  for (int i = 0; i < 64; ++i) {
+    const Toy& t = toys[i];
+    if (!t.alive) continue;
+    const ToyKind& k = toyKind(t.kind);
+    const int img = toyImg_[t.kind];
+    const float r = t.r;
+    // 「ぽん」: 小さく出て、大きく膨らみ、元の大きさへ戻る（bornFx は 1 → 0）
+    float z = 1.0f;
+    if (t.bornFx > 0) {
+      const float p = 1.0f - t.bornFx;
+      z = p < 0.45f ? 0.35f + 2.0f * p : 1.25f - 0.455f * (p - 0.45f);
+    }
+    if (img < 0) {  // 絵がまだ無い: 光る玉
+      const int rr = (int)(r * z * 0.9f);
+      g.fillCircle((int)t.x, (int)t.y, rr, k.color);
+      g.drawCircle((int)t.x, (int)t.y, rr, kWhite);
+      continue;
+    }
+    float zx = z, zy = z;
+    if (k.material == Material::Jelly) {  // ぷるぷる: 動いているほど大きく、絵の軸で伸び縮み
+      float sp = (fabsf(t.vx) + fabsf(t.vy)) / (2.0f * s);
+      if (sp > 1) sp = 1;
+      float ph = (now_ % 420u) / 420.0f;
+      ph = ph < 0.5f ? 4.0f * ph - 1.0f : 3.0f - 4.0f * ph;
+      const float wob = ph * (0.035f + 0.075f * sp);
+      zx *= 1.0f + wob;
+      zy *= 1.0f - wob;
+    }
+    if (k.material == Material::Balloon) {  // ひも: 結び目から重力の向きへ垂れる（絵と一緒には回らない）
+      const float c = cosf(t.ang), sn = sinf(t.ang);
+      const float ku = knot_[t.kind][0] / 64.0f * r * z, kv = knot_[t.kind][1] / 64.0f * r * z;
+      const float kx = t.x + ku * c - kv * sn, ky = t.y + ku * sn + kv * c;
+      float sw = ((now_ + i * 97u) % 900u) / 900.0f;
+      sw = (sw < 0.5f ? 4.0f * sw - 1.0f : 3.0f - 4.0f * sw) * 0.16f * r;
+      const float mx = kx + gdx * r * 0.42f - gdy * sw, my = ky + gdy * r * 0.42f + gdx * sw;
+      const float ex = kx + gdx * r * 0.85f + gdy * sw, ey = ky + gdy * r * 0.85f - gdx * sw;
+      const uint16_t sc = rgb565(236, 232, 244);
+      g.drawLine((int)kx, (int)ky, (int)mx, (int)my, sc);
+      g.drawLine((int)mx, (int)my, (int)ex, (int)ey, sc);
+    }
+    g.drawImage(img, t.x, t.y, t.ang * 57.29578f, zx, zy);
+    // つや: 絵は回るが、光は左上から当たったまま（回さずに上から足す）
+    const float off = (k.shape == Shape::Duck || k.shape == Shape::Fish) ? 0.20f : (k.shape == Shape::Ring ? 0.52f : 0.38f);
+    const int hx = (int)(t.x - r * z * off * 0.94f), hy = (int)(t.y - r * z * off);
+    switch (k.material) {
+      case Material::Metal:
+      case Material::Bell: sparkle(g, hx, hy, (int)(r * 0.26f) + 1, th, kWhite); break;
+      case Material::Glass:
+      case Material::Jelly: g.fillRect(hx - th, hy - th, th * 2, th * 2, kWhite); break;
+      case Material::Balloon: g.fillCircle(hx, hy, (int)(r * 0.11f) + 1, kWhite); break;
+      default: break;
     }
   }
-  const Toy* t = world_.toys();
-  for (int i = 0; i < 64; ++i)
-    if (t[i].alive) drawToy(g, t[i], box);
+}
+
+// 名前の札・帯のボタンに出す小さな絵（box の中に収まる大きさで、回さずに貼る）
+void App::drawToyIcon(Gfx& g, int kind, int x, int y, int box) {
+  const ToyKind& k = toyKind(kind);
+  const int img = toyImg_[kind];
+  if (img < 0) {
+    g.fillCircle(x, y, box / 2 - 2, k.color);
+    return;
+  }
+  float z = box / (k.radius * lay_.scale * 2.5f);
+  if (z > 1) z = 1;
+  g.drawImage(img, (float)x, (float)y, 0, z, z);
+}
+
+void App::drawSpray(Gfx& g) {
+  const uint16_t c1 = rgb565(240, 250, 255), c2 = rgb565(150, 214, 255);
+  const int big = lay_.round ? 3 : 2, small = lay_.round ? 2 : 1;
+  for (const auto& d : drops_) {
+    if (d.life <= 0) continue;
+    const bool young = d.life > d.life0 * 0.4f;
+    const int z = young ? big : small;
+    g.fillRect((int)d.x - z / 2, (int)d.y - z / 2, z, z, young ? c1 : c2);
+  }
+}
+
+void App::drawFx(Gfx& g) {
+  const float s = lay_.scale;
+  const int th = lay_.round ? 2 : 1;
   for (const auto& f : fx_) {
     if (!f.on) continue;
-    const int r = (int)((6 + 22 * f.t) * lay_.scale);
-    const uint16_t c = blend565(f.c, kBg, (uint8_t)(f.t * 255));
-    g.drawCircle((int)f.x, (int)f.y, r, c);
-    g.drawCircle((int)f.x, (int)f.y, r / 2, c);
+    const int x = (int)f.x, y = (int)f.y;
+    const uint8_t fade = (uint8_t)(f.t * 255);
+    if (f.kind == 1) {  // 出てきた: 輪が広がり、きらきらが 6 つ飛ぶ
+      g.drawCircle(x, y, (int)((7 + 20 * f.t) * s), blend565(kWhite, rgb565(70, 90, 200), fade));
+      static const uint16_t kCol[3] = {rgb565(255, 236, 120), rgb565(255, 255, 255), rgb565(255, 170, 214)};
+      const float d = (9 + 30 * f.t) * s;
+      const int a = (int)((3.6f - 3.0f * f.t) * s);
+      for (int k = 0; k < 6; ++k) sparkle(g, x + (int)(kDir6[k][0] * d), y + (int)(kDir6[k][1] * d), a, th, kCol[k % 3]);
+    } else {  // 片付け: おもちゃの色の雲がぽふっと広がり、きらめきが残る
+      const float d = (4 + 15 * f.t) * s;
+      const int rr = (int)((5.5f * (1.0f - f.t) + 0.5f) * s);
+      const uint16_t c = blend565(blend565(f.c, kWhite, 110), rgb565(120, 170, 255), fade);
+      for (int k = 0; k < 6; k += 2) g.fillCircle(x + (int)(kDir6[k][0] * d), y + (int)(kDir6[k][1] * d), rr, c);
+      for (int k = 1; k < 6; k += 2)
+        sparkle(g, x + (int)(kDir6[k][0] * d * 1.5f), y + (int)(kDir6[k][1] * d * 1.5f), (int)((3.0f - 2.4f * f.t) * s), th, kWhite);
+    }
   }
 }
 
-// 回した点
-static inline void rot(float c, float s, float x, float y, float ox, float oy, int& rx, int& ry) {
-  rx = (int)(ox + x * c - y * s);
-  ry = (int)(oy + x * s + y * c);
-}
-
-void App::drawToy(Gfx& g, const Toy& t, Rect& box) {
-  (void)box;
-  const ToyKind& k = toyKind(t.kind);
-  const float c = cosf(t.ang), s = sinf(t.ang);
-  const float r = t.r;
-  const float X = t.x, Y = t.y;
-  const uint16_t col = k.color, acc = k.accent;
-  int ax, ay, bx, by, cx, cy;
-  auto poly = [&](int n, float rad, float phase) {  // 正多角形（中心から三角形を並べる）
-    for (int i = 0; i < n; ++i) {
-      float a0 = phase + 6.2831853f * i / n, a1 = phase + 6.2831853f * (i + 1) / n;
-      rot(c, s, cosf(a0) * rad, sinf(a0) * rad, X, Y, ax, ay);
-      rot(c, s, cosf(a1) * rad, sinf(a1) * rad, X, Y, bx, by);
-      g.fillTriangle((int)X, (int)Y, ax, ay, bx, by, col);
-    }
-  };
-  switch (k.shape) {
-    case Shape::Ball:
-      g.fillCircle((int)X, (int)Y, (int)r, col);
-      rot(c, s, 0, -r * 0.55f, X, Y, ax, ay);
-      rot(c, s, 0, r * 0.55f, X, Y, bx, by);
-      g.drawLine(ax, ay, bx, by, acc);
-      rot(c, s, r * 0.5f, 0, X, Y, ax, ay);
-      g.fillCircle(ax, ay, (int)(r * 0.22f) + 1, acc);
-      break;
-    case Shape::Box: {
-      const float q = r * 0.86f;
-      rot(c, s, -q, -q, X, Y, ax, ay);
-      rot(c, s, q, -q, X, Y, bx, by);
-      rot(c, s, q, q, X, Y, cx, cy);
-      int dx, dy;
-      rot(c, s, -q, q, X, Y, dx, dy);
-      g.fillTriangle(ax, ay, bx, by, cx, cy, col);
-      g.fillTriangle(ax, ay, cx, cy, dx, dy, col);
-      rot(c, s, -q * 0.4f, -q * 0.4f, X, Y, ax, ay);
-      rot(c, s, q * 0.4f, q * 0.4f, X, Y, bx, by);
-      g.drawLine(ax, ay, bx, by, acc);
-      rot(c, s, q * 0.4f, -q * 0.4f, X, Y, ax, ay);
-      rot(c, s, -q * 0.4f, q * 0.4f, X, Y, bx, by);
-      g.drawLine(ax, ay, bx, by, acc);
-      break;
-    }
-    case Shape::Tri: poly(3, r * 1.12f, -1.5708f); g.fillCircle((int)X, (int)Y, (int)(r * 0.2f) + 1, acc); break;
-    case Shape::Star:
-      for (int i = 0; i < 5; ++i) {
-        float a0 = -1.5708f + 6.2831853f * i / 5, am = a0 + 6.2831853f / 10, a1 = a0 + 6.2831853f / 5;
-        rot(c, s, cosf(a0) * r * 1.2f, sinf(a0) * r * 1.2f, X, Y, ax, ay);
-        rot(c, s, cosf(am) * r * 0.5f, sinf(am) * r * 0.5f, X, Y, bx, by);
-        rot(c, s, cosf(a1) * r * 1.2f, sinf(a1) * r * 1.2f, X, Y, cx, cy);
-        g.fillTriangle((int)X, (int)Y, ax, ay, bx, by, col);
-        g.fillTriangle((int)X, (int)Y, bx, by, cx, cy, col);
-      }
-      g.fillCircle((int)X, (int)Y, (int)(r * 0.22f) + 1, acc);
-      break;
-    case Shape::Heart:
-      rot(c, s, -r * 0.45f, -r * 0.22f, X, Y, ax, ay);
-      g.fillCircle(ax, ay, (int)(r * 0.52f), col);
-      rot(c, s, r * 0.45f, -r * 0.22f, X, Y, ax, ay);
-      g.fillCircle(ax, ay, (int)(r * 0.52f), col);
-      rot(c, s, -r * 0.95f, -r * 0.05f, X, Y, ax, ay);
-      rot(c, s, r * 0.95f, -r * 0.05f, X, Y, bx, by);
-      rot(c, s, 0, r * 1.0f, X, Y, cx, cy);
-      g.fillTriangle(ax, ay, bx, by, cx, cy, col);
-      rot(c, s, -r * 0.45f, -r * 0.35f, X, Y, ax, ay);
-      g.fillCircle(ax, ay, (int)(r * 0.15f) + 1, acc);
-      break;
-    case Shape::Diamond: {
-      rot(c, s, 0, -r * 1.2f, X, Y, ax, ay);
-      rot(c, s, r * 0.78f, 0, X, Y, bx, by);
-      rot(c, s, 0, r * 1.2f, X, Y, cx, cy);
-      int dx, dy;
-      rot(c, s, -r * 0.78f, 0, X, Y, dx, dy);
-      g.fillTriangle(ax, ay, bx, by, cx, cy, col);
-      g.fillTriangle(ax, ay, cx, cy, dx, dy, col);
-      g.drawLine(dx, dy, bx, by, acc);
-      break;
-    }
-    case Shape::Hex: poly(6, r * 1.05f, 0); g.drawCircle((int)X, (int)Y, (int)(r * 0.45f), acc); break;
-    case Shape::Ring: {
-      g.fillArc((int)X, (int)Y, (int)r, (int)(r * 0.52f), 0, 360, col);
-      const float a = t.ang * 57.29578f;
-      g.fillArc((int)X, (int)Y, (int)r, (int)(r * 0.52f), a, a + 40, acc);
-      break;
-    }
-    case Shape::Duck:
-      rot(c, s, r * 0.12f, r * 0.22f, X, Y, ax, ay);
-      g.fillCircle(ax, ay, (int)(r * 0.82f), col);
-      rot(c, s, -r * 0.42f, -r * 0.48f, X, Y, ax, ay);
-      g.fillCircle(ax, ay, (int)(r * 0.5f), col);
-      rot(c, s, -r * 0.85f, -r * 0.55f, X, Y, bx, by);
-      rot(c, s, -r * 1.2f, -r * 0.38f, X, Y, cx, cy);
-      {
-        int dx, dy;
-        rot(c, s, -r * 0.85f, -r * 0.3f, X, Y, dx, dy);
-        g.fillTriangle(bx, by, cx, cy, dx, dy, rgb565(255, 140, 30));
-      }
-      rot(c, s, -r * 0.5f, -r * 0.6f, X, Y, ax, ay);
-      g.fillCircle(ax, ay, (int)(r * 0.1f) + 1, rgb565(20, 20, 30));
-      break;
-    case Shape::Fish:
-      rot(c, s, r * 0.15f, 0, X, Y, ax, ay);
-      g.fillCircle(ax, ay, (int)(r * 0.72f), col);
-      rot(c, s, -r * 0.45f, 0, X, Y, ax, ay);
-      rot(c, s, -r * 1.15f, -r * 0.6f, X, Y, bx, by);
-      rot(c, s, -r * 1.15f, r * 0.6f, X, Y, cx, cy);
-      g.fillTriangle(ax, ay, bx, by, cx, cy, col);
-      rot(c, s, r * 0.45f, -r * 0.18f, X, Y, ax, ay);
-      g.fillCircle(ax, ay, (int)(r * 0.12f) + 1, acc);
-      break;
-    default: g.fillCircle((int)X, (int)Y, (int)r, col); break;
-  }
-  // 素材の印: 金属・ガラス・鈴は光、風船はひも
-  switch (k.material) {
-    case Material::Metal:
-    case Material::Glass:
-    case Material::Bell:
-      g.fillCircle((int)(X - r * 0.35f), (int)(Y - r * 0.4f), (int)(r * 0.16f) + 1, rgb565(255, 255, 255));
-      break;
-    case Material::Balloon: {
-      int ex, ey;
-      rot(c, s, 0, r * 1.0f, X, Y, ex, ey);
-      int fx2, fy2;
-      rot(c, s, r * 0.2f, r * 1.7f, X, Y, fx2, fy2);
-      g.drawLine(ex, ey, fx2, fy2, rgb565(220, 220, 220));
-      break;
-    }
-    default: break;
-  }
-  if (t.bornFx > 0) {  // 出てきたときの光の輪
-    const float f = t.bornFx;
-    const int rr = (int)(r * (1.2f + (1.0f - f) * 1.3f));
-    g.drawCircle((int)X, (int)Y, rr, blend565(kBg, rgb565(255, 255, 255), (uint8_t)(f * 255)));
-  }
-}
-
-void App::drawHud(Gfx& g, Rect& box) {
-  (void)box;
+void App::drawHud(Gfx& g) {
   const int W = lay_.w, H = lay_.h;
   if (now_ < toastUntil_) {
-    const int y = lay_.round ? (int)(H * 0.20f) : 16;
-    const int px = lay_.round ? 28 : 16;
-    const int w = textW(toast_, px);
-    g.fillRoundRect(W / 2 - w / 2 - 6, y - px / 2 - 5, w + 12, px + 10, (px + 10) / 2, rgb565(20, 28, 56));
-    g.drawText(W / 2, y, toast_, px, kText, Align::Center);
+    int x, y, w, h, px;
+    toastRect(x, y, w, h, px);
+    // 上からすべり込む
+    const uint32_t age = now_ - toastStart_;
+    if (age < 140) y -= (int)((140 - age) * 10 * lay_.scale / 140);
+    const uint16_t edge = toastKind_ >= 0 ? toyKind(toastKind_).color : kAccent;
+    g.fillRoundRect(x, y, w, h, h / 2, edge);
+    g.fillRoundRect(x + 2, y + 2, w - 4, h - 4, (h - 4) / 2, kPanel);
+    const int cy = y + h / 2;
+    if (toastKind_ >= 0) {
+      drawToyIcon(g, toastKind_, x + h / 2 + 2, cy, h - 6);
+      const int nx = x + h + 3;
+      g.drawText(nx, cy + 1, toastNo_, px * 3 / 4, kGold, Align::Left);
+      g.drawText(nx + textW(toastNo_, px * 3 / 4), cy, toast_, px, kText, Align::Left);
+    } else {
+      g.drawText(W / 2, cy, toast_, px, kText, Align::Center);
+    }
   }
   if (set_.showStats) {
     char buf[64];
     snprintf(buf, sizeof(buf), "水 %d/%d  %.0ffps  物理 %.1fms", world_.count(), world_.limit(), fps_, physMs_);
     const int y = lay_.round ? (int)(H * 0.82f) : H - (lay_.hasKeys ? 10 : kZoneH + 10);
-    g.drawText(W / 2, y, buf, lay_.round ? 22 : 12, kDim, Align::Center);
+    const int px = lay_.round ? 22 : 12;
+    g.drawText(W / 2 + 1, y + 1, buf, px, kInk, Align::Center);
+    g.drawText(W / 2, y, buf, px, kText, Align::Center);
   }
 }
 
-void App::drawButtonsHint(Gfx& g, Rect& box) {
-  (void)box;
+// CoreS3 の下の帯の 3 つのボタン（あめ玉の形。押すと沈む）。show = false のときは場所の印だけ
+void App::drawButtons(Gfx& g, const char* const labels[3], bool show, bool menu) {
   const int W = lay_.w, H = lay_.h;
-  const bool show = now_ < hintUntil_;
-  static const char* const kLabels[3] = {"おもちゃ", "水", "片付け"};
   for (int i = 0; i < 3; ++i) {
     const int cx = W * (2 * i + 1) / 6;
     const bool down = btn_[i].down;
-    if (show || down) {
-      const uint16_t bg = down ? rgb565(40, 70, 130) : rgb565(18, 26, 52);
-      g.fillRoundRect(cx - W / 6 + 4, H - kZoneH + 6, W / 3 - 8, kZoneH - 10, 8, bg);
-      g.drawText(cx, H - kZoneH / 2 + 1, kLabels[i], 14, down ? kText : kDim, Align::Center);
-    } else {
-      g.fillRoundRect(cx - 14, H - 5, 28, 3, 1, kRim);  // 消えている間も場所の印だけ出す
+    if (!show && !down) {
+      g.fillRoundRect(cx - 12, H - 6, 24, 4, 2, kCandy[i]);  // 消えている間も場所の印だけ出す
+      continue;
     }
+    const int bw = W / 3 - 10, bh = kZoneH - 11, x = cx - bw / 2, y = H - kZoneH + 4;
+    g.fillRoundRect(x, y + 3, bw, bh, 11, kCandyDark[i]);
+    const int top = y + (down ? 2 : 0);
+    g.fillRoundRect(x, top, bw, bh, 11, down ? blend565(kCandy[i], kWhite, 90) : kCandy[i]);
+    const int iy = top + bh / 2, ix = x + 18;
+    if (menu) {
+      if (i == 0) g.fillTriangle(ix - 6, iy + 4, ix + 6, iy + 4, ix, iy - 6, kInk);
+      else if (i == 2) g.fillTriangle(ix - 6, iy - 4, ix + 6, iy - 4, ix, iy + 6, kInk);
+      g.drawText(i == 1 ? cx : cx + 8, iy + 1, labels[i], 14, kInk, Align::Center);
+      continue;
+    }
+    if (i == 0) {
+      drawToyIcon(g, kIconKind, ix, iy, 24);
+    } else if (i == 1) {  // しずく
+      const uint16_t c = rgb565(24, 96, 210);
+      g.fillCircle(ix, iy + 3, 6, c);
+      g.fillTriangle(ix - 5, iy, ix + 5, iy, ix, iy - 10, c);
+      g.fillRect(ix - 3, iy + 1, 2, 4, kWhite);
+    } else {  // きらきら（片付け）
+      sparkle(g, ix - 1, iy + 2, 6, 2, kWhite);
+      sparkle(g, ix + 7, iy - 6, 3, 1, kWhite);
+    }
+    g.drawText(cx + 10, iy + 1, labels[i], 14, kInk, Align::Center);
   }
 }
 
@@ -889,32 +1129,75 @@ void App::drawMenu(Gfx& g) {
   const int W = lay_.w, H = lay_.h;
   const bool rnd = lay_.round;
   const float s = rnd ? 1.6f : 1.0f;
-  g.drawText(W / 2, (int)(rnd ? H * 0.14f : 14), "設定", (int)(16 * s), kAccent, Align::Center);
+  const int ty = (int)(rnd ? H * 0.135f : 15);
+  g.drawText(W / 2, ty, "設定", (int)(18 * s), kGold, Align::Center);
+  sparkle(g, W / 2 - (int)(34 * s), ty - (int)(2 * s), (int)(4 * s), rnd ? 2 : 1, kCandy[2]);
+  sparkle(g, W / 2 + (int)(34 * s), ty + (int)(2 * s), (int)(3 * s), rnd ? 2 : 1, kCandy[1]);
+  // いま何番目か（点の列）
+  {
+    const int sp = (int)(8 * s), x0 = W / 2 - (itemCount_ - 1) * sp / 2, y = ty + (int)(17 * s);
+    for (int i = 0; i < itemCount_; ++i) {
+      if (i == menuSel_) g.fillCircle(x0 + i * sp, y, (int)(3 * s), kCandy[i & 3]);
+      else g.fillCircle(x0 + i * sp, y, (int)(1.3f * s), kDim);
+    }
+  }
   char l[48], v[48];
-  const int cy = H / 2;
+  const int cy = H / 2 + (rnd ? 0 : 2);
   for (int d = -1; d <= 1; ++d) {
     const int idx = (menuSel_ + d + itemCount_ * 4) % itemCount_;
-    itemText(items_[idx], l, sizeof l, v, sizeof v);
-    if (d == 0) {
-      const int bw = (int)(rnd ? W * 0.80f : W - 24), bh = (int)(56 * s);
-      g.fillRoundRect(W / 2 - bw / 2, cy - bh / 2, bw, bh, (int)(12 * s), rgb565(24, 44, 92));
-      g.drawText(W / 2, cy - (int)(12 * s), l, (int)(20 * s), kText, Align::Center);
-      g.drawText(W / 2, cy + (int)(14 * s), v, (int)(16 * s), kAccent, Align::Center);
+    const Item it = items_[idx];
+    itemText(it, l, sizeof l, v, sizeof v);
+    if (d != 0) {
+      g.drawText(W / 2, cy + d * (int)(51 * s), l, (int)(15 * s), kDim, Align::Center);
+      continue;
+    }
+    const int bw = (int)(rnd ? W * 0.80f : W - 28), bh = (int)(62 * s), x = W / 2 - bw / 2, y = cy - bh / 2;
+    const uint16_t edge = kCandy[idx & 3];
+    g.fillRoundRect(x, y, bw, bh, (int)(15 * s), edge);
+    g.fillRoundRect(x + 3, y + 3, bw - 6, bh - 6, (int)(12 * s), kPanel);
+    g.drawText(W / 2, cy - (int)(13 * s), l, (int)(20 * s), kText, Align::Center);
+    // 「変える」の目印
+    const int ax = x + bw - (int)(14 * s), ah = (int)(6 * s);
+    g.fillTriangle(ax - ah, cy - ah, ax - ah, cy + ah, ax, cy, edge);
+    // 値: 数は目盛り、あり／なしはスイッチ、ほかは文字
+    const int vy = cy + (int)(15 * s);
+    int level = -1, levels = 0, toggle = -1;
+    switch (it) {
+      case ItVolume: level = set_.volume; levels = 10; break;
+      case ItWaterAmount: level = set_.waterAmount % 3 + 1; levels = 3; break;
+      case ItToyMax: level = (set_.toyMax & 3) + 1; levels = 4; break;
+      case ItGravity: level = (set_.gravity & 3) + 1; levels = 4; break;
+      case ItBrightness: level = set_.brightness; levels = 5; break;
+      case ItWaterSound: toggle = set_.waterSound; break;
+      case ItVibration: toggle = set_.vibration; break;
+      case ItShowNames: toggle = set_.showNames; break;
+      case ItShowStats: toggle = set_.showStats; break;
+      default: break;
+    }
+    const int vpx = (int)(16 * s);
+    if (levels > 0) {
+      const int sw = (int)((levels > 5 ? 8 : 14) * s), gap = (int)(3 * s), sh = (int)(10 * s);
+      const int tw = textW(v, vpx);
+      const int total = levels * sw + (levels - 1) * gap + (int)(8 * s) + tw;
+      const int gx0 = W / 2 - total / 2;
+      for (int i = 0; i < levels; ++i)
+        g.fillRoundRect(gx0 + i * (sw + gap), vy - sh / 2, sw, sh, (int)(3 * s), i < level ? edge : kPanelHi);
+      g.drawText(gx0 + total, vy, v, vpx, kText, Align::Right);
+    } else if (toggle >= 0) {
+      const int tw2 = (int)(34 * s), thh = (int)(18 * s), tw = textW(v, vpx);
+      const int gx0 = W / 2 - (tw2 + (int)(8 * s) + tw) / 2;
+      g.fillRoundRect(gx0, vy - thh / 2, tw2, thh, thh / 2, toggle ? kCandy[3] : kPanelHi);
+      g.fillCircle(toggle ? gx0 + tw2 - thh / 2 : gx0 + thh / 2, vy, thh / 2 - (int)(3 * s), toggle ? kWhite : kDim);
+      g.drawText(gx0 + tw2 + (int)(8 * s), vy, v, vpx, kText, Align::Left);
     } else {
-      const int y = cy + d * (int)(50 * s);
-      g.drawText(W / 2, y, l, (int)(15 * s), kDim, Align::Center);
+      g.drawText(W / 2, vy, v, vpx, edge, Align::Center);
     }
   }
   if (lay_.hasKeys) {
     g.drawText(W / 2, (int)(H * 0.87f), "A 次へ・B 変える・A+B 閉じる", (int)(13 * s), kDim, Align::Center);
   } else {
-    static const char* const kLabels[3] = {"▲ 前", "変える", "▼ 次"};
-    for (int i = 0; i < 3; ++i) {
-      const int cx = W * (2 * i + 1) / 6;
-      const bool down = btn_[i].down;
-      g.fillRoundRect(cx - W / 6 + 4, H - kZoneH + 6, W / 3 - 8, kZoneH - 10, 8, down ? rgb565(40, 70, 130) : rgb565(18, 26, 52));
-      g.drawText(cx, H - kZoneH / 2 + 1, kLabels[i], 14, kText, Align::Center);
-    }
+    static const char* const kLabels[3] = {"前", "変える", "次"};
+    drawButtons(g, kLabels, true, true);
   }
 }
 
@@ -923,19 +1206,31 @@ void App::drawCalib(Gfx& g) {
   const bool rnd = lay_.round;
   const float s = rnd ? 1.6f : 1.0f;
   const bool first = mode_ == Mode::CalibDown;
-  g.drawText(W / 2, (int)(H * (rnd ? 0.22f : 0.12f)), first ? "傾きを合わせる 1/2" : "傾きを合わせる 2/2", (int)(16 * s), kAccent, Align::Center);
-  g.drawText(W / 2, (int)(H * (rnd ? 0.33f : 0.26f)), first ? "画面の「下」の辺を下にして" : "画面の「右」の辺を下にして", (int)(15 * s), kText, Align::Center);
-  g.drawText(W / 2, (int)(H * (rnd ? 0.41f : 0.36f)), "立てて持ち、どこかを押す", (int)(15 * s), kText, Align::Center);
-  // 下（または右）を指す矢印
-  const int cx = W / 2, cy = (int)(H * 0.62f), a = (int)(26 * s);
-  if (first) g.fillTriangle(cx - a, cy - a / 2, cx + a, cy - a / 2, cx, cy + a, kAccent);
-  else g.fillTriangle(cx - a / 2, cy - a, cx - a / 2, cy + a, cx + a, cy, kAccent);
-  char buf[48];
+  g.drawText(W / 2, (int)(H * (rnd ? 0.20f : 0.09f)), first ? "傾きを合わせる 1/2" : "傾きを合わせる 2/2", (int)(16 * s), kGold, Align::Center);
+  g.drawText(W / 2, (int)(H * (rnd ? 0.30f : 0.22f)), first ? "画面の「下」の辺を下にして" : "画面の「右」の辺を下にして", (int)(15 * s), kText, Align::Center);
+  g.drawText(W / 2, (int)(H * (rnd ? 0.375f : 0.31f)), "立てて持ち、どこかを押す", (int)(15 * s), kText, Align::Center);
+  // 水準器: 玉（いまの重力）を、的（下 または 右）へ合わせる
   float gx, gy;
   mapTilt(ax_, ay_, gx, gy);
+  const int cx = W / 2, cy = (int)(H * (rnd ? 0.60f : 0.585f)), R = (int)(34 * s), br = (int)(7 * s);
+  const float tx = first ? 0.0f : 1.0f, ty = first ? 1.0f : 0.0f;
+  const bool hit = gx * tx + gy * ty > 0.85f;
+  g.fillCircle(cx, cy, R + (int)(3 * s), hit ? kCandy[3] : kCandy[1]);
+  g.fillCircle(cx, cy, R, kPanel);
+  g.fillCircle(cx + (int)(tx * (R - br)), cy + (int)(ty * (R - br)), br + (int)(2 * s), kPanelHi);  // 的
+  const int ah = (int)(8 * s), ad = R + (int)(12 * s);                                              // 的の外の矢印
+  if (first) g.fillTriangle(cx - ah, cy + ad, cx + ah, cy + ad, cx, cy + ad + ah, kGold);
+  else g.fillTriangle(cx + ad, cy - ah, cx + ad, cy + ah, cx + ad + ah, cy, kGold);
+  float bx = gx, by = gy;
+  const float bl = sqrtf(bx * bx + by * by);
+  if (bl > 1.0f) { bx /= bl; by /= bl; }
+  const int px = cx + (int)(bx * (R - br)), py = cy + (int)(by * (R - br));
+  g.fillCircle(px, py, br, hit ? kCandy[3] : kCandy[0]);
+  g.fillRect(px - br / 2, py - br / 2, rnd ? 3 : 2, rnd ? 3 : 2, kWhite);
+  char buf[48];
   snprintf(buf, sizeof buf, "いまの重力 x %+.2f  y %+.2f", gx, gy);
-  g.drawText(W / 2, (int)(H * (rnd ? 0.80f : 0.84f)), buf, (int)(12 * s), kDim, Align::Center);
-  g.drawText(W / 2, (int)(H * (rnd ? 0.87f : 0.93f)), lay_.hasKeys ? "A+B でやめる" : "電源キーでやめる", (int)(12 * s), kDim, Align::Center);
+  g.drawText(W / 2, (int)(H * (rnd ? 0.825f : 0.875f)), buf, (int)(12 * s), kDim, Align::Center);
+  g.drawText(W / 2, (int)(H * (rnd ? 0.885f : 0.955f)), lay_.hasKeys ? "A+B でやめる" : "電源キーでやめる", (int)(12 * s), kDim, Align::Center);
 }
 
 }  // namespace sb
