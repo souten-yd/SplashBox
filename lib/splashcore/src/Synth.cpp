@@ -127,14 +127,15 @@ void Synth::startBubble(float vol, float size01) {
   //  減衰 d = 0.043 f + 0.0014 f^1.5 [1/s]（1kHz で時定数 ~11ms、3kHz で ~3ms。すぐ消える「ぷちっ」）。
   //  高さの上がり方は d の 0.1 倍（ξ）。0.1.0 は時定数 25〜65ms・380Hz〜で 0.3 秒ほど鳴り、「ポヨポヨ」に聞こえた。
   const float sz = size01 * size01 * size01;           // 小さい泡ほど多い
-  const float f = 1000.0f + (1.0f - sz) * 2500.0f + rnd() * 300.0f;
+  // 12/06「パチパチがでかい」: 高い泡は耳につくので 0.8〜2.6kHz に下げ、立ち上がりを 3ms にして「ぷつ」の角を丸める
+  const float f = 800.0f + (1.0f - sz) * 1600.0f + rnd() * 200.0f;
   const float d = 0.043f * f + 0.0014f * f * sqrtf(f);
   v->inc = f * invSr_;
   v->incMul = expf(0.1f * d * invSr_);
   v->peak = vol;
   v->amp = vol;
   v->ampMul = expf(-d * invSr_);
-  v->attackLen = sr_ / 2000;
+  v->attackLen = sr_ * 3 / 1000;
 }
 
 void Synth::startNoiseBurst(float vol, float decay, float cutoff, float sweep) {
@@ -159,14 +160,14 @@ void Synth::handle(const Event& e) {
       const ToyKind& k = toyKind(e.kind);
       // 強くぶつかるほど少し高く・大きく
       float pm = 0.97f + 0.06f * e.vol;
-      startSpec(k.sound, 0.25f + 0.55f * e.vol, 1, pm);
+      startSpec(k.sound, 0.18f + 0.40f * e.vol, 1, pm);  // 12/06 利用者「少し下げて」で約 3dB 下げた
       break;
     }
-    case Ev::Bubble: startBubble(0.10f + 0.25f * e.vol, e.p); break;
+    case Ev::Bubble: startBubble(0.05f + 0.12f * e.vol, e.p); break;
     case Ev::Splash: {
-      startNoiseBurst(0.30f + 0.45f * e.vol, 0.06f + 0.10f * e.vol, 0.55f, 0.3f);
+      startNoiseBurst(0.20f + 0.30f * e.vol, 0.06f + 0.10f * e.vol, 0.55f, 0.3f);
       int n = 2 + (int)(e.vol * 4);
-      for (int i = 0; i < n; ++i) startBubble(0.08f + 0.2f * e.vol * rnd(), rnd());
+      for (int i = 0; i < n; ++i) startBubble(0.04f + 0.10f * e.vol * rnd(), rnd());
       break;
     }
     case Ev::Spawn: {
@@ -205,7 +206,7 @@ void Synth::render(int16_t* out, int n) {
     bubbleAcc_ += water_ * water_ * 35.0f * n * invSr_;  // 強い流れで 1 秒に最大 35 個（主役は雑音の「じゃばじゃば」。泡は粒立ち）
     while (bubbleAcc_ >= 1.0f) {
       bubbleAcc_ -= 1.0f;
-      startBubble(0.04f + 0.18f * water_ * rnd(), rnd());
+      startBubble(0.02f + 0.08f * water_ * rnd(), rnd());
     }
   }
 
@@ -227,7 +228,7 @@ void Synth::render(int16_t* out, int n) {
       wLp1_ += c1 * (w - wLp1_);
       wLp2_ += c2 * (wLp1_ - wLp2_);
       wLp3_ += 0.2f * ((wLp1_ - wLp2_) - wLp3_);
-      mix += wLp3_ * water_ * wGain_ * 0.9f;
+      mix += wLp3_ * water_ * wGain_ * 0.6f;  // 12/06 利用者「水面の音を少し下げて」
     }
 
     for (auto& v : v_) {

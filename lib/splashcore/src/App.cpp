@@ -26,7 +26,8 @@ const uint16_t kAccent = rgb565(90, 190, 255);
 
 const int kToyMax[4] = {12, 24, 36, 48};
 const float kGravity[4] = {0.5f, 1.0f, 1.5f, 2.0f};
-const float kWaterAmount[3] = {0.45f, 0.65f, 0.85f};
+// 最初・やり直しの水の量（上限に対する割合）。12/06 利用者「水はちょっとずつ増やしたい。初めから上限っぽい」で下げた
+const float kWaterAmount[3] = {0.20f, 0.32f, 0.45f};
 const float kManual[5] = {0.0f, 0.30f, 0.50f, 0.75f, 1.0f};
 const char* const kLimitName[5] = {"自動", "少", "中", "多", "最大"};
 const char* const kAmountName[3] = {"少", "中", "多"};
@@ -253,7 +254,7 @@ void App::onTap(int b) {
     float l = sqrtf(upx * upx + upy * upy);
     if (l < 0.2f) { upx = 0; upy = -1; l = 1; }
     const float ext = (lay_.w < lay_.h ? lay_.w : lay_.h) * 0.38f;
-    int added = world_.addWater(cx + upx / l * ext, cy + upy / l * ext, 40, world_.interactionRadius() * 1.6f);
+    int added = world_.addWater(cx + upx / l * ext, cy + upy / l * ext, 25, world_.interactionRadius() * 1.3f);
     synth_->triggerSplash(0.5f);
     if (added == 0) toast("水がいっぱい", 1200);
   }
