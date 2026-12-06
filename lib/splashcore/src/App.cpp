@@ -772,16 +772,17 @@ void App::artWork(Gfx& g) {
       if (want < 0 && !lay_.hasKeys && toyImg_[kIconKind] == -1) want = kIconKind;
       if (want < 0 && set_.spawnOrder == 1 && toyImg_[set_.nextKind % kToyKinds] == -1) want = set_.nextKind % kToyKinds;  // 図鑑の次
       if (want < 0) return;
-      artSize_ = toyArtSize(toyKind(want).radius * lay_.scale);
+      artSize_ = toyArtSize(toyKind(want).radius * lay_.scale * toyArtDetail(lay_.scale));
       artBuf_ = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)artSize_ * artSize_);
       if (!artBuf_) { toyImg_[want] = -2; return; }
       artKind_ = want;
       artRow_ = 0;
     }
-    const float r = toyKind(artKind_).radius * lay_.scale;
+    const float detail = toyArtDetail(lay_.scale);
+    const float r = toyKind(artKind_).radius * lay_.scale * detail;
     while (artRow_ < artSize_) {
       const int y1 = artRow_ + 4 < artSize_ ? artRow_ + 4 : artSize_;
-      paintToyArt(artKind_, r, artBuf_, artSize_, artRow_, y1);
+      paintToyArt(artKind_, r, artBuf_, artSize_, artRow_, y1, detail);
       artRow_ = y1;
       if (pf_->micros() - t0 > kArtBudgetUs) return;
     }
@@ -847,7 +848,9 @@ void App::render(Gfx& g) {
     if (water_.ok()) {
       water_.clear(now_);
       water_.showMoon = false;
+      water_.invalidate();
       water_.paint(g, all);
+      water_.invalidate();  // この上に文字を描く
       water_.showMoon = true;
     } else {
       g.fillRect(0, 0, W, H, kBg);
@@ -871,21 +874,30 @@ void App::render(Gfx& g) {
     const float* y = world_.ys();
     for (int i = 0; i < world_.count(); ++i) box.add((int)x[i], (int)y[i], (int)world_.particleRadius() + 2);
   }
+  // 水と背景の上に重ねるもの。縦の範囲を WaterView へ知らせる（背景だけの行を塗り直さないための印）
+  auto over = [&](int x, int y, int r) {
+    box.add(x, y, r);
+    water_.touch(y - r, y + r);
+  };
+  auto overRect = [&](const Rect& r) {
+    box.add(r);
+    water_.touch(r.y0, r.y1);
+  };
   {
     const Toy* t = world_.toys();
     for (int i = 0; i < 64; ++i)
-      if (t[i].alive) box.add((int)t[i].x, (int)t[i].y, (int)(t[i].r * 2.3f) + 4);  // 絵（1.5 倍）× ぽんの膨らみ・風船のひも
+      if (t[i].alive) over((int)t[i].x, (int)t[i].y, (int)(t[i].r * 2.3f) + 4);  // 絵（1.5 倍）× ぽんの膨らみ・風船のひも
     for (const auto& d : drops_)
-      if (d.life > 0) box.add((int)d.x, (int)d.y, 3);
+      if (d.life > 0) over((int)d.x, (int)d.y, 3);
     for (const auto& f : fx_)
-      if (f.on) box.add((int)f.x, (int)f.y, (int)(44 * s) + 2);
+      if (f.on) over((int)f.x, (int)f.y, (int)(44 * s) + 2);
   }
   if (now_ < toastUntil_) {
     int x, y, w, h, px;
     toastRect(x, y, w, h, px);
     Rect r;
     r.x0 = x - 2; r.x1 = x + w + 2; r.y0 = y - (int)(10 * s) - 2; r.y1 = y + h + 2;
-    box.add(r);
+    overRect(r);
   }
   if (set_.showStats) {
     const int sy = lay_.round ? (int)(H * 0.82f) : H - (lay_.hasKeys ? 10 : kZoneH + 10);
@@ -894,16 +906,22 @@ void App::render(Gfx& g) {
     r.x1 = lay_.round ? W / 2 + 170 : W - 1;
     r.y0 = sy - 16;
     r.y1 = sy + 16;
-    box.add(r);
+    overRect(r);
   }
   if (!lay_.hasKeys) {
     Rect r;
     r.x0 = 0; r.x1 = W - 1; r.y0 = H - kZoneH; r.y1 = H - 1;
-    box.add(r);  // 帯の印は毎回描く（小さい）
+    overRect(r);  // 帯の印は毎回描く（小さい）
   }
   Rect region = box;
   region.add(prevBox_);
-  if (fullRedraw_) { region.x0 = region.y0 = 0; region.x1 = W - 1; region.y1 = H - 1; fullRedraw_ = false; }
+  if (fullRedraw_) {
+    region.x0 = region.y0 = 0;
+    region.x1 = W - 1;
+    region.y1 = H - 1;
+    fullRedraw_ = false;
+    water_.invalidate();
+  }
   region.clamp(W, H);
   box.clamp(W, H);
   prevBox_ = box;
@@ -918,7 +936,7 @@ void App::render(Gfx& g) {
     const int16_t* fm = water_.foam();
     const int fz = lay_.round ? 3 : 2;
     const uint16_t foamC = rgb565(206, 238, 255);
-    for (int i = 0; i < water_.foamCount(); ++i) g.fillRect(fm[i * 2] - fz / 2, fm[i * 2 + 1] - fz / 2, fz, fz, foamC);
+    for (int i = 0; i < water_.foamCount(); ++i) g.fillRect(fm[i * 2] - fz / 2, fm[i * 2 + 1] - fz / 2, fz, fz - 1, foamC);
     // のぼる泡
     const uint16_t bubC = rgb565(176, 228, 255);
     for (const auto& b : bubbles_) {
@@ -951,6 +969,7 @@ void App::drawToys(Gfx& g) {
   const Toy* toys = world_.toys();
   const float s = lay_.scale;
   const int th = lay_.round ? 2 : 1;  // 細い線・点の太さ
+  const float invDetail = 1.0f / toyArtDetail(s);
   float gdx = gx_, gdy = gy_;
   const float gl = sqrtf(gdx * gdx + gdy * gdy);
   if (gl < 0.2f) { gdx = 0; gdy = 1; }
@@ -973,7 +992,7 @@ void App::drawToys(Gfx& g) {
       g.drawCircle((int)t.x, (int)t.y, rr, kWhite);
       continue;
     }
-    float zx = z, zy = z;
+    float zx = z * invDetail, zy = z * invDetail;  // 絵は細かく描いてあるので縮めて貼る
     if (k.material == Material::Jelly) {  // ぷるぷる: 動いているほど大きく、絵の軸で伸び縮み
       float sp = (fabsf(t.vx) + fabsf(t.vy)) / (2.0f * s);
       if (sp > 1) sp = 1;
@@ -1020,6 +1039,7 @@ void App::drawToyIcon(Gfx& g, int kind, int x, int y, int box) {
   }
   float z = box / (k.radius * lay_.scale * 2.5f);
   if (z > 1) z = 1;
+  z /= toyArtDetail(lay_.scale);
   g.drawImage(img, (float)x, (float)y, 0, z, z);
 }
 
@@ -1050,7 +1070,7 @@ void App::drawFx(Gfx& g) {
     } else {  // 片付け: おもちゃの色の雲がぽふっと広がり、きらめきが残る
       const float d = (4 + 15 * f.t) * s;
       const int rr = (int)((5.5f * (1.0f - f.t) + 0.5f) * s);
-      const uint16_t c = blend565(blend565(f.c, kWhite, 110), rgb565(120, 170, 255), fade);
+      const uint16_t c = blend565(blend565(f.c, kWhite, 60), rgb565(120, 170, 255), (uint8_t)(fade / 2));
       for (int k = 0; k < 6; k += 2) g.fillCircle(x + (int)(kDir6[k][0] * d), y + (int)(kDir6[k][1] * d), rr, c);
       for (int k = 1; k < 6; k += 2)
         sparkle(g, x + (int)(kDir6[k][0] * d * 1.5f), y + (int)(kDir6[k][1] * d * 1.5f), (int)((3.0f - 2.4f * f.t) * s), th, kWhite);

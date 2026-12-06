@@ -28,7 +28,11 @@ class SoftGfx : public Gfx {
     for (int y = cy0_; y <= cy1_; ++y) hline(cx0_, cx1_, y, c);
   }
   void drawPixel(int x, int y, uint16_t c) {
-    if (x >= cx0_ && x <= cx1_ && y >= cy0_ && y <= cy1_) { px_[y * w_ + x] = c; ++statPixels; }
+    if (x >= cx0_ && x <= cx1_ && y >= cy0_ && y <= cy1_) {
+      px_[y * w_ + x] = c;
+      ++statPixels;
+      if (!hits.empty()) ++hits[y * w_ + x];
+    }
   }
   void hline(int x0, int x1, int y, uint16_t c) {
     if (y < cy0_ || y > cy1_) return;
@@ -36,6 +40,8 @@ class SoftGfx : public Gfx {
     x0 = std::max(x0, cx0_); x1 = std::min(x1, cx1_);
     if (x1 >= x0) statPixels += x1 - x0 + 1;
     for (int x = x0; x <= x1; ++x) px_[y * w_ + x] = c;
+    if (!hits.empty())
+      for (int x = x0; x <= x1; ++x) ++hits[y * w_ + x];
   }
   void drawLine(int x0, int y0, int x1, int y1, uint16_t c) {
     ++statCalls;
@@ -168,8 +174,28 @@ class SoftGfx : public Gfx {
       const float dx = x0 + 0.5f - cx, dy = y + 0.5f - cy;
       int fx = (int)(((dx * c + dy * s) / zx + im.w * 0.5f) * 65536.0f);
       int fy = (int)(((-dx * s + dy * c) / zy + im.h * 0.5f) * 65536.0f);
-      uint16_t* dst = &px_[y * w_ + x0];
-      for (int x = x0; x <= x1; ++x, fx += stepX, fy += stepY, ++dst) {
+      // この行で画像の中に入る x の範囲だけを歩く（LovyanGFX も行ごとに左右の端を先に求める）
+      int ka = 0, kb = x1 - x0;
+      auto clipAxis = [&](int f0, int step, int size) {
+        const long long lim = (long long)size << 16;
+        if (step == 0) {
+          if (f0 < 0 || f0 >= lim) kb = -1;
+          return;
+        }
+        // 0 <= f0 + step*k < lim
+        double a = -(double)f0 / step, b = ((double)lim - 1 - f0) / step;
+        if (a > b) std::swap(a, b);
+        const int lo = (int)ceil(a - 1e-9), hi = (int)floor(b + 1e-9);
+        if (lo > ka) ka = lo;
+        if (hi < kb) kb = hi;
+      };
+      clipAxis(fx, stepX, im.w);
+      clipAxis(fy, stepY, im.h);
+      if (kb < ka) continue;
+      fx += stepX * ka;
+      fy += stepY * ka;
+      uint16_t* dst = &px_[y * w_ + x0 + ka];
+      for (int x = x0 + ka; x <= x0 + kb; ++x, fx += stepX, fy += stepY, ++dst) {
         const int sx = fx >> 16, sy = fy >> 16;
         if ((unsigned)sx >= (unsigned)im.w || (unsigned)sy >= (unsigned)im.h) continue;
         const uint16_t v = im.px[(size_t)sy * im.w + sx];
@@ -208,6 +234,8 @@ class SoftGfx : public Gfx {
   std::vector<Text> texts;
   // 重さの見積り用: 描画の呼び出しの数と、書いた画素の数（切り取りの後）
   long statCalls = 0, statPixels = 0;
+  // 試験用: 画素ごとの書いた回数（w*h に resize すると数え始める）
+  std::vector<uint8_t> hits;
   void drawText(int x, int y, const char* s, int px, uint16_t c, Align a) override {
     ++statCalls;
     texts.push_back({x, y, px, c, a, s, cx0_, cy0_, cx1_, cy1_});

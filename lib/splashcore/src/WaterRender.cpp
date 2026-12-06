@@ -24,7 +24,7 @@ constexpr int kT = 120;        // これ以上が水（離れた粒 1 つが、�
 constexpr int kT1 = 200;       // 縁の明るい線の内側
 constexpr int kT2 = 330;       // 明るい帯の内側（ここから奥は距離で色を決める）
 constexpr int kWallD = 62;     // 入れ物の外の「距離」（空気ではないので水面を作らない）
-constexpr int kMaxFoam = 96;
+constexpr int kMaxFoam = 48;
 
 inline float trif(float x) {
   x -= floorf(x);
@@ -40,7 +40,8 @@ inline uint16_t mix565(int r0, int g0, int b0, int r1, int g1, int b1, float t, 
 }  // namespace
 
 void WaterView::release() {
-  free(f_); free(d_); free(gain_); free(stamp_); free(bg_); free(chord_); free(ring_); free(decorAt_);
+  free(f_); free(d_); free(gain_); free(stamp_); free(bg_); free(chord_); free(ring_); free(decorAt_); free(clean_); free(touched_);
+  clean_ = touched_ = nullptr;
   f_ = nullptr;
   d_ = gain_ = stamp_ = nullptr;
   bg_ = ring_ = decorAt_ = nullptr;
@@ -89,12 +90,16 @@ bool WaterView::init(int w, int h, bool round, float hr, float pr) {
   ring_ = (uint16_t*)malloc(sizeof(uint16_t) * bands_ * 2);
   chord_ = (int16_t*)malloc(sizeof(int16_t) * bands_ * 4);
   decorAt_ = (uint16_t*)malloc(sizeof(uint16_t) * (bands_ + 1));
-  if (!f_ || !d_ || !gain_ || !stamp_ || !bg_ || !ring_ || !chord_ || !decorAt_) {
+  clean_ = (uint8_t*)malloc(bands_);
+  touched_ = (uint8_t*)malloc(bands_);
+  if (!f_ || !d_ || !gain_ || !stamp_ || !bg_ || !ring_ || !chord_ || !decorAt_ || !clean_ || !touched_) {
     release();
     return false;
   }
   memset(f_, 0, cells * sizeof(uint16_t));
   memset(d_, kWallD, cells);
+  memset(clean_, 0, bands_);
+  memset(touched_, 0, bands_);
 
   // 足し込みの型: 粒が格子の中のどこにあるか（4×4 通り）ごとに、まわりの格子点への重み (1 - r²/rk²)²
   for (int sy = 0; sy < 4; ++sy)
@@ -219,8 +224,23 @@ bool WaterView::init(int w, int h, bool round, float hr, float pr) {
   return true;
 }
 
+void WaterView::touch(int y0, int y1) {
+  if (!touched_) return;
+  int a = y0 / rh_, b = y1 / rh_;
+  if (y0 < 0) a = 0;
+  if (b > bands_ - 1) b = bands_ - 1;
+  for (; a <= b; ++a) touched_[a] = 1;
+}
+
+void WaterView::invalidate() {
+  if (clean_) memset(clean_, 0, bands_);
+}
+
 void WaterView::twinkle(uint32_t nowMs) {
+  if (!twinkleOn_) nowMs = 0;
   tick_ = nowMs / 120;
+  palTick_ = nowMs / 150;  // 星の色を変える刻み
+  nowMs = palTick_ * 150;
   for (int k = 0; k < 8; ++k) {
     const float b = trif(nowMs / 2400.0f + k / 8.0f);
     pal_[k] = mix565(74, 70, 140, 255, 255, 236, b * b);
@@ -273,7 +293,7 @@ void WaterView::build(const World& w, float gx, float gy, uint32_t nowMs) {
       dst += stride;
       st += S;
     }
-    if ((i & 1) && foamN_ < kMaxFoam && vx[i] * vx[i] + vy[i] * vy[i] > fast2) {
+    if ((i & 3) == 1 && foamN_ < kMaxFoam && vx[i] * vx[i] + vy[i] * vy[i] > fast2) {
       foam_[foamN_ * 2] = (int16_t)xs[i];
       foam_[foamN_ * 2 + 1] = (int16_t)ys[i];
       ++foamN_;
@@ -378,12 +398,27 @@ void WaterView::paint(Gfx& g, const Rect& rg) {
   const int c = c_, rh = rh_, stride = stride_;
   static const int kTh[3] = {kT, kT1, kT2};
   int spans = 0;
+  const bool palChanged = palTick_ != paintedPal_;
+  paintedPal_ = palTick_;
   for (int yb = (rg.y0 / rh) * rh; yb <= rg.y1; yb += rh) {
     const int y0 = yb < rg.y0 ? rg.y0 : yb;
     const int y1 = yb + rh - 1 > rg.y1 ? rg.y1 : yb + rh - 1;
     const int hh = y1 - y0 + 1;
     const int band = yb / rh;
     int xa = rg.x0, xb = rg.x1 + 1;  // [xa, xb)
+    const bool sky = bx1_ < bx0_ || yb / c + 1 < by0_ || yb / c > by1_;  // 水の無い行
+    if (sky && clean_[band]) {
+      // この行は前に背景で塗ったまま: 塗り直さない。星の色が変わったときだけ、星を塗る
+      if (palChanged)
+        for (int q = decorAt_[band]; q < decorAt_[band + 1]; ++q) {
+          const Decor& dc = decor_[q];
+          if (dc.pal >= 8) continue;
+          const int a = dc.x0 < xa ? xa : dc.x0, b = dc.x1 > xb ? xb : dc.x1;
+          if (b > a) { g.fillSpan(a, y0, b - a, hh, pal_[dc.pal]); ++spans; }
+        }
+      continue;
+    }
+    clean_[band] = sky ? 1 : 0;
     if (round_) {  // 丸い縁の輪。その外は描かない（丸い画面の外）
       const int16_t* ch = chord_ + band * 4;
       auto ringSpan = [&](int a, int b, uint16_t col) {
@@ -427,7 +462,7 @@ void WaterView::paint(Gfx& g, const Rect& rg) {
 
     const int j = yb / c;
     const int sub = (yb - j * c) / rh;  // 0 = 格子の行の上半分、1 = 下半分
-    if (bx1_ < bx0_ || j + 1 < by0_ || j > by1_) {  // 水の無い行
+    if (sky) {
       emitBg(xa, xb);
     } else {
       // 水のありうる列だけ格子を歩く（外は背景）
@@ -486,6 +521,9 @@ void WaterView::paint(Gfx& g, const Rect& rg) {
     }
     if (runX1 > runX0) { g.fillSpan(runX0, y0, runX1 - runX0, hh, runC); ++spans; }
   }
+  // このフレームに上から描かれる行は、次のフレームで塗り直す
+  for (int b = 0; b < bands_; ++b)
+    if (touched_[b]) { clean_[b] = 0; touched_[b] = 0; }
   lastSpans = spans;
 }
 

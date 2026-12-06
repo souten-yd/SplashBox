@@ -163,7 +163,8 @@ struct Art {
   Shape shape;
   Material mat;
   Col base, ink, outline, neon, cheek;
-  float px;   // 1 画素の長さ（当たりの半径 = 1）
+  float px;   // 絵の 1 画素の長さ（当たりの半径 = 1）。縁をなめらかにする幅
+  float fp;   // 画面の 1 画素の長さ。線・目・輪郭の「これより細くしない」太さ（絵は画面より細かく描くことがある）
   float ow;   // 輪郭の太さ
   float lw;   // 細い線の太さの半分
   float knotU, knotV;
@@ -183,7 +184,7 @@ Col baseAt(const Art& a, float u, float v) {
     case Shape::Ring: {  // 浮き輪のしま（上下左右の 4 か所）
       const float au = fabsf(u), av = fabsf(v);
       const float k = (au > av ? av / (au + 1e-4f) : au / (av + 1e-4f));  // 0（軸の上）〜1（斜め）
-      return mixc(mixc(b, {255, 255, 255}, 0.78f), b, sstep(0.36f, 0.36f + 2.0f * a.px, k));
+      return mixc(mixc(b, {255, 255, 255}, 0.78f), b, sstep(0.36f, 0.36f + 2.0f * a.fp, k));
     }
     case Shape::Fish: {
       if (fishBody(u, v) > 0.02f) return mixc(scale(b, 0.80f), a.neon, 0.25f);  // 尾とひれは濃い色
@@ -220,30 +221,37 @@ Col material(const Art& a, Col b, float u, float v, float t, bool& clear) {
       return c;
     }
     case Material::Metal: {  // 磨いた金属: 上は空の明るさ、地平線の暗い帯、下は床の照り返し
-      const float s = v * 0.85f - (1.0f - e) * 0.30f + u * 0.12f;
+      // 地平線（暗い帯の始まり）は顔より下に置く（顔は明るい側に乗せて読めるようにする）
+      const float s = v * 0.85f - (1.0f - e) * 0.30f + u * 0.12f - 0.36f;
       float L;
-      if (s < -0.06f) L = 1.28f - 0.34f * sstep(-0.95f, -0.06f, s);
-      else L = 0.60f + 0.44f * sstep(0.02f, 0.85f, s);  // 暗い帯でも顔（濃い色）が読める明るさに留める
+      if (s < -0.06f) L = 1.26f - 0.30f * sstep(-1.25f, -0.06f, s);
+      else L = 0.46f + 0.56f * sstep(0.02f, 0.50f, s);
       L = L * (1.0f - cov(fabsf(s + 0.02f) - 0.045f, a.px) * 0.25f);
       Col c = scale(mixc(b, {200, 214, 236}, 0.35f), L);
-      if (s >= -0.06f && s < 0.25f) c = mixc(c, {70, 96, 150}, 0.30f);  // 暗い帯は青く
+      if (s >= -0.06f && s < 0.22f) c = mixc(c, {50, 70, 130}, 0.34f);  // 暗い帯は青く
       return scale(c, 0.80f + 0.20f * sstep(0.0f, 0.16f, t));
     }
     case Material::Glass: {  // 透ける: 縁の明るい帯と映り込みだけを描き、中は後ろの水が見える
-      const float band = maxf(0.20f, 2.2f * a.px);
+      const float band = maxf(0.20f, 2.2f * a.fp);
       if (t < band) return mixc(white, b, 0.25f + 0.60f * sstep(0.0f, band, t));
       const float q = (u + v) * 0.7071f, r = (v - u) * 0.7071f;
-      if (fabsf(q + 0.40f) < maxf(0.07f, 0.6f * a.px) && fabsf(r) < 0.46f) return white;                 // 太い映り込み
-      if (fabsf(q + 0.18f) < maxf(0.03f, 0.5f * a.px) && fabsf(r + 0.05f) < 0.30f) return mixc(white, b, 0.25f);
+      if (fabsf(q + 0.40f) < maxf(0.07f, 0.6f * a.fp) && fabsf(r) < 0.46f) return white;                 // 太い映り込み
+      if (fabsf(q + 0.18f) < maxf(0.03f, 0.5f * a.fp) && fabsf(r + 0.05f) < 0.30f) return mixc(white, b, 0.25f);
       if (t < band + 0.16f && q > 0.42f) return mixc(b, white, 0.30f);                                   // 下の縁の照り返し
       clear = true;
       return b;
     }
     case Material::Plastic: {  // つやつや: 平らな明るい色、はっきりした陰、縁に沿った白いつや
       Col c = mixc(b, scale(b, 0.70f), 0.85f * sstep(0.22f, 0.36f, u * 0.55f + v * 0.75f + (0.45f - t) * 0.55f));
-      const float g = fabsf(t - maxf(0.21f, a.ow + 1.6f * a.px)) - maxf(0.055f, 0.6f * a.px);
-      const float dir = -(u + v) * 0.7071f;
-      c = mixc(c, white, 0.88f * cov(g, a.px) * sstep(0.22f, 0.36f, dir));
+      if (a.shape == Shape::Duck || a.shape == Shape::Fish) {
+        // 頭の周りに白い輪ができると大きな目に見えるので、体の上の小さな楕円にする
+        const float hx = a.shape == Shape::Duck ? u - 0.20f : u - 0.02f, hy = a.shape == Shape::Duck ? v - 0.02f : v + 0.34f;
+        c = mixc(c, white, 0.85f * cov(sdEllipse(hx, hy, 0.26f, 0.085f), a.px));
+      } else {
+        const float g = fabsf(t - maxf(0.21f, a.ow + 1.6f * a.fp)) - maxf(0.055f, 0.6f * a.fp);
+        const float dir = -(u + v) * 0.7071f;
+        c = mixc(c, white, 0.88f * cov(g, a.px) * sstep(0.22f, 0.36f, dir));
+      }
       return c;
     }
     case Material::Stone: {  // 粒と割れ目とコケ
@@ -270,9 +278,9 @@ Col material(const Art& a, Col b, float u, float v, float t, bool& clear) {
       static const float kBub[3][3] = {{0.34f, 0.30f, 0.14f}, {-0.30f, 0.42f, 0.10f}, {0.12f, -0.28f, 0.08f}};
       for (const auto& bb : kBub) {
         const float d = len(u - bb[0], v - bb[1]) - bb[2];
-        if (d < a.px) {
+        if (d < a.fp) {
           c = mixc(c, white, 0.22f * cov(d, a.px));
-          c = mixc(c, white, 0.60f * cov(fabsf(d + 0.5f * a.px) - 0.5f * a.px, a.px));
+          c = mixc(c, white, 0.60f * cov(fabsf(d + 0.5f * a.fp) - 0.5f * a.fp, a.px));
         }
       }
       const float hl = sdEllipse(u + 0.24f, v + 0.46f, 0.36f, 0.17f);
@@ -285,8 +293,8 @@ Col material(const Art& a, Col b, float u, float v, float t, bool& clear) {
       c = mixc(c, {255, 252, 220}, 0.62f * sstep(0.62f, 0.10f, len(u + 0.30f, v + 0.40f)));
       const float band = fabsf(fabsf(v + 0.04f) - 0.075f) - a.lw;
       c = scale(c, 1.0f - 0.42f * cov(band, a.px));
-      const float slit = minf(sdSeg(u, v, -0.40f, 0.50f, 0.40f, 0.50f) - maxf(0.05f, 0.55f * a.px),
-                              minf(len(u + 0.40f, v - 0.50f), len(u - 0.40f, v - 0.50f)) - maxf(0.13f, 1.1f * a.px));
+      const float slit = minf(sdSeg(u, v, -0.40f, 0.50f, 0.40f, 0.50f) - maxf(0.05f, 0.55f * a.fp),
+                              minf(len(u + 0.40f, v - 0.50f), len(u - 0.40f, v - 0.50f)) - maxf(0.13f, 1.1f * a.fp));
       c = mixc(c, {44, 26, 10}, cov(slit, a.px));
       return c;
     }
@@ -295,20 +303,20 @@ Col material(const Art& a, Col b, float u, float v, float t, bool& clear) {
       c = mixc(c, scale(b, 0.66f), 0.75f * sstep(0.30f, 1.0f, u * 0.55f + v * 0.80f));
       const float x = u + 0.36f, y = v + 0.40f;
       const float hl = sdEllipse(x * 0.82f + y * 0.57f, -x * 0.57f + y * 0.82f, 0.15f, 0.30f);
-      if (t > a.ow + a.px) c = mixc(c, white, 0.85f * cov(hl, a.px));
+      if (t > a.ow + a.fp) c = mixc(c, white, 0.85f * cov(hl, a.px));
       return c;
     }
     case Material::Chip:
     default: {  // ピコ: 暗い基板に光る配線とはんだの点
       Col c = mixc({10, 12, 34}, {30, 34, 78}, e);
-      const float glow = fabsf(t - (a.ow + 1.6f * a.px)) - 0.5f * a.px;  // 輪郭の内側の光の線
+      const float glow = fabsf(t - (a.ow + 1.6f * a.fp)) - 0.5f * a.fp;  // 輪郭の内側の光の線
       c = mixc(c, scale(a.neon, 0.55f), cov(glow, a.px));
       const float cs = 0.46f;
       const float gu = u / cs + 8.5f, gv = v / cs + 8.5f;
       const int ix = (int)floorf(gu), iy = (int)floorf(gv);
       const float fu = (gu - ix - 0.5f) * cs, fv = (gv - iy - 0.5f) * cs;  // 升目の中心からのずれ
       const uint32_t h = hashi(ix, iy, a.seed);
-      const float lw = maxf(0.035f, 0.5f * a.px);
+      const float lw = maxf(0.035f, 0.5f * a.fp);
       float d = 1e9f;
       switch (h & 3) {
         case 0: d = fabsf(fv); break;
@@ -316,10 +324,10 @@ Col material(const Art& a, Col b, float u, float v, float t, bool& clear) {
         case 2: d = minf(fu > 0 ? fabsf(fv) : 1e9f, fv > 0 ? fabsf(fu) : 1e9f); break;
         default: break;
       }
-      if (t > a.ow + 3.0f * a.px) {
+      if (t > a.ow + 3.0f * a.fp) {
         c = mixc(c, scale(a.neon, 0.80f), cov(d - lw, a.px));
         if ((h & 3) >= 2) {
-          const float node = len(fu, fv) - maxf(0.085f, 1.0f * a.px);
+          const float node = len(fu, fv) - maxf(0.085f, 1.0f * a.fp);
           c = mixc(c, mixc(a.neon, white, 0.5f), cov(node, a.px));
         }
       }
@@ -342,21 +350,21 @@ void face(const Art& a, float u, float v, float cx, float cy, float s, int style
       if (m > 0.3f) clear = false;
     }
   }
-  const float er = maxf(0.115f * s, 0.95f * a.px);
-  const float ex = maxf(0.30f * s, er + 1.0f * a.px);
+  const float er = maxf(0.115f * s, 0.95f * a.fp);
+  const float ex = maxf(0.30f * s, er + 1.0f * a.fp);
   const float ey = -0.07f * s;
   float m;
-  if (style == 4) m = cov(sdSeg(ax, y, ex - er, ey, ex + er, ey) - maxf(0.04f * s, 0.5f * a.px), a.px);
+  if (style == 4) m = cov(sdSeg(ax, y, ex - er, ey, ex + er, ey) - maxf(0.04f * s, 0.5f * a.fp), a.px);
   else m = cov(len(ax - ex, y - ey) - er, a.px);
   if (m > 0) {
     c = mixc(c, a.ink, m);
     if (m > 0.3f) clear = false;
-    if (style != 4 && er > 1.7f * a.px) {  // 目の光
+    if (style != 4 && er > 1.7f * a.fp) {  // 目の光
       const float sx = x < 0 ? -ex : ex;
       c = mixc(c, white, cov(len(x - sx + 0.34f * er, y - ey + 0.34f * er) - 0.36f * er, a.px));
     }
   }
-  const float lw = maxf(0.042f * s, 0.5f * a.px);
+  const float lw = maxf(0.042f * s, 0.5f * a.fp);
   float d;
   switch (style) {
     case 0: d = y > 0.12f * s ? fabsf(len(x, y - 0.10f * s) - 0.16f * s) - lw : 1e9f; break;
@@ -426,12 +434,12 @@ void decor(const Art& a, float u, float v, float t, Col& c, bool& clear) {
         if (m > 0) { c = mixc(c, a.cheek, m); if (m > 0.3f) clear = false; }
       }
       // 目（黒目に光）
-      const float er = maxf(0.125f, 1.05f * a.px);
+      const float er = maxf(0.125f, 1.05f * a.fp);
       const float m = cov(len(u + 0.50f, v + 0.58f) - er, a.px);
       if (m > 0) {
         c = mixc(c, a.ink, m);
         if (m > 0.3f) clear = false;
-        if (er > 1.5f * a.px) c = mixc(c, white, cov(len(u + 0.50f + 0.36f * er, v + 0.58f + 0.36f * er) - 0.40f * er, a.px));
+        if (er > 1.5f * a.fp) c = mixc(c, white, cov(len(u + 0.50f + 0.36f * er, v + 0.58f + 0.36f * er) - 0.40f * er, a.px));
       }
       break;
     }
@@ -451,16 +459,16 @@ void decor(const Art& a, float u, float v, float t, Col& c, bool& clear) {
         }
       }
       // 目（白目と黒目と光）
-      const float er = maxf(0.20f, 1.9f * a.px);
+      const float er = maxf(0.20f, 1.9f * a.fp);
       const float dEye = len(u - 0.50f, v + 0.14f) - er;
-      if (dEye < a.px) {
+      if (dEye < a.fp) {
         float m = cov(dEye, a.px);
         c = mixc(c, a.ink, m);
-        m = cov(dEye + maxf(0.05f, 0.8f * a.px), a.px);
+        m = cov(dEye + maxf(0.05f, 0.8f * a.fp), a.px);
         c = mixc(c, a.mat == Material::Chip ? Col{10, 12, 34} : white, m);
         const float pr = er * 0.54f;
         c = mixc(c, a.mat == Material::Chip ? a.neon : a.ink, cov(len(u - 0.54f, v + 0.13f) - pr, a.px));
-        if (pr > 1.3f * a.px) c = mixc(c, white, cov(len(u - 0.54f + 0.4f * pr, v + 0.13f + 0.4f * pr) - 0.42f * pr, a.px));
+        if (pr > 1.3f * a.fp) c = mixc(c, white, cov(len(u - 0.54f + 0.4f * pr, v + 0.13f + 0.4f * pr) - 0.42f * pr, a.px));
         clear = false;
       }
       break;
@@ -469,14 +477,15 @@ void decor(const Art& a, float u, float v, float t, Col& c, bool& clear) {
   }
 }
 
-void setup(Art& a, int kind, float radiusPx) {
+void setup(Art& a, int kind, float radiusPx, float detail) {
   const ToyKind& k = toyKind(kind);
   a.shape = k.shape;
   a.mat = k.material;
   a.base = from565(k.color);
   a.px = 1.0f / radiusPx;
-  a.ow = maxf(0.085f, 1.05f * a.px);
-  a.lw = maxf(0.028f, 0.5f * a.px);
+  a.fp = detail / radiusPx;
+  a.ow = maxf(0.085f, 1.05f * a.fp);
+  a.lw = maxf(0.028f, 0.5f * a.fp);
   a.seed = (uint32_t)kind * 2654435761u + 17u;
   a.cheek = {255, 124, 150};
   a.neon = mixc(a.base, kNeon[(int)k.shape], 0.75f);
@@ -532,14 +541,14 @@ int toyArtSize(float radiusPx) { return 2 * (int)ceilf(radiusPx * 1.5f) + 3; }
 
 void toyArtKnot(int kind, float& u, float& v) {
   Art a;
-  setup(a, kind, 10.0f);
+  setup(a, kind, 10.0f, 1.0f);
   u = a.knotU;
   v = a.knotV + 0.20f;
 }
 
-void paintToyArt(int kind, float radiusPx, uint16_t* out, int size, int y0, int y1) {
+void paintToyArt(int kind, float radiusPx, uint16_t* out, int size, int y0, int y1, float detail) {
   Art a;
-  setup(a, kind, radiusPx);
+  setup(a, kind, radiusPx, detail);
   const float c = (size - 1) * 0.5f;
   for (int y = y0; y < y1; ++y) {
     const float v = (y - c) * a.px;

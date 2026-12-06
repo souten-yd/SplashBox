@@ -38,6 +38,14 @@ class WaterView {
   // region の中の背景・水・丸い縁をすべて塗る。region は画面の中に収まっていること
   void paint(Gfx& g, const Rect& region);
 
+  // 背景だけの行を塗り直さないための印（PSRAM へ書く量を減らす。StopWatch で効く）。
+  // 決まり: 「水の無い行（帯）を背景で塗ったあと、その行に何も描いていなければ、次のフレームはその行を飛ばす」。
+  // App は、水と背景のほかに描いたもの（おもちゃ・しぶき・演出・文字）の縦の範囲を touch で知らせる。
+  // 画面の全部を描き直すとき・この部品を通さずに描いたとき（設定の文字）は invalidate を呼ぶ。
+  void touch(int y0, int y1);
+  void invalidate();
+  void setTwinkle(bool on) { twinkleOn_ = on; }   // 試験用: 星のまたたきを止める
+
   // その場所の水: 0 = 空気、1 = 水面の近く、2 = 水の中
   int waterAt(int x, int y) const;
 
@@ -67,7 +75,10 @@ class WaterView {
   int bx0_ = 0, by0_ = 0, bx1_ = -1, by1_ = -1;  // 前回、場に値を入れた格子の範囲
   Rect box_;
   int upX_ = 0, upY_ = -1;        // 上（重力の反対）のとなりの格子
-  uint32_t tick_ = 0;
+  uint32_t tick_ = 0, palTick_ = 0, paintedPal_ = 0xFFFFFFFFu;
+  bool twinkleOn_ = true;
+  uint8_t* clean_ = nullptr;      // 帯ごと: 1 = いま画面のその行は背景だけ
+  uint8_t* touched_ = nullptr;    // 帯ごと: 1 = このフレームに上から何か描いた
 
   // 行（帯）ごとの表
   int bands_ = 0;
@@ -82,7 +93,7 @@ class WaterView {
   uint16_t rim_[3];               // 水面の縁（上向き・きらめき・横や下）
   uint16_t shallow_ = 0;
 
-  int16_t foam_[2 * 96];
+  int16_t foam_[2 * 48];
   int foamN_ = 0;
 };
 

@@ -79,6 +79,8 @@ class App {
   World& world() { return world_; }
   const Settings& settings() const { return set_; }
   bool menuOpen() const { return mode_ != Mode::Play; }
+  void setStarTwinkle(bool on) { water_.setTwinkle(on); }   // 試験用（部分の描き直しと全面の描き直しを比べる）
+  bool artBusy() const { return artKind_ >= 0; }             // おもちゃの絵を描いている途中か
   float fps() const { return fps_; }
   float physicsMs() const { return physMs_; }
   void requestFullRedraw() { fullRedraw_ = true; menuSig_ = 0; }
