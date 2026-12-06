@@ -1,0 +1,11 @@
+{
+  "name": "splashcore",
+  "version": "0.1.0",
+  "description": "SplashBox の芯: 粒子の流体・おもちゃの剛体・100 種の目録・効果音の合成（機器に依存しない）",
+  "frameworks": "*",
+  "platforms": "*",
+  "build": {
+    "flags": ["-O2", "-std=gnu++17"],
+    "srcDir": "src"
+  }
+}

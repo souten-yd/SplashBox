@@ -1,0 +1,55 @@
+name: build
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  host:
+    name: PC の試験（物理・音・操作・負荷）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: host/run.sh
+
+  firmware:
+    name: ファーム（CoreS3・StopWatch ランチャー用）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            ~/.cache/pip
+          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+      # pioarduino の platform は pioarduino の PlatformIO core で作る（ChaosWatch と同じ）
+      - name: PlatformIO
+        run: |
+          python -m pip install --upgrade pip
+          pip install "https://github.com/pioarduino/platformio-core/archive/refs/tags/v6.2.0.post1.zip"
+      - name: Build
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then VER="0.0.0"; fi
+          PIO=pio tools/make_release.sh "$VER"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: splashbox-${{ github.sha }}
+          path: out/
+      - name: Release の資産（タグのときだけ）
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            out/splashbox-launcher.bin
+            out/manifest.json
+            out/splashbox-cores3.bin
