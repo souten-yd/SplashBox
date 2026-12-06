@@ -70,7 +70,13 @@ class DevicePlatform : public Platform {
 #ifdef SB_LAUNCHER
     return "ランチャーへ戻る";
 #else
-    return otherApp() ? "もとのアプリへ" : nullptr;
+    // 面が 3 つ以上（2026-12-06 から CoreS3 は コンパニオン・SplashBox・ChaosWatch）なので、行き先の名前を出す
+    const esp_partition_t* o = otherApp();
+    if (!o) return nullptr;
+    esp_app_desc_t d;
+    if (esp_ota_get_partition_description(o, &d) != ESP_OK || !d.project_name[0]) return "ほかのアプリへ";
+    snprintf(backBuf_, sizeof(backBuf_), "%.24s へ", d.project_name);
+    return backBuf_;
 #endif
   }
   void goBack() override {
@@ -85,7 +91,7 @@ class DevicePlatform : public Platform {
 
  private:
 #ifndef SB_LAUNCHER
-  // CoreS3: もう 1 つの面（出荷時の区画表の app0/app1）に起動できるアプリがあれば、そこへ戻れる
+  // CoreS3: 次の面（esp_ota_get_next_update_partition。面が 3 つなら app1 → ota_2 → ota_0 の順）に起動できるアプリがあれば、そこへ移れる
   static const esp_partition_t* otherApp() {
     const esp_partition_t* run = esp_ota_get_running_partition();
     const esp_partition_t* o = esp_ota_get_next_update_partition(nullptr);
@@ -97,6 +103,7 @@ class DevicePlatform : public Platform {
 #endif
   uint32_t vibOffAt_ = 0;
   volatile int vibReqMs_ = 0;
+  char backBuf_[40] = {0};
 };
 
 static Synth g_synth;
