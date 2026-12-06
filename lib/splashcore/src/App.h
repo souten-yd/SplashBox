@@ -241,6 +241,8 @@ class App {
   Gfx* artGfx_ = nullptr;         // 作り置きを置いた画面
   uint32_t menuSig_ = 0;           // 設定の画面を最後に描いたときの中身（同じなら描き直さない）
   uint32_t lastVib_ = 0;
+  float hitTokens_ = 3.0f;      // おもちゃの音の数の枠（1 秒に約 8 回）
+  uint32_t hitTokAt_ = 0;
   int lastHitKind_ = -1;
 
   // オイルタイマー

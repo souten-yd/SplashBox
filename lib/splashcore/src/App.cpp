@@ -54,6 +54,15 @@ inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi 
 // ---- 世界からの知らせ ----------------------------------------------------------------------
 void appToyHit(void* ctx, int kind, float s) {
   App* a = (App*)ctx;
+  // おもちゃの音は全体で 1 秒に約 8 回まで（12/06 利用者「オモチャの音がうるさい」）。
+  // 弱い当たり（転がって触れ合う程度）は鳴らさない。強い当たりは数の枠を少し越えても鳴らす
+  if (s < 0.12f) return;
+  const uint32_t now = a->now_;
+  a->hitTokens_ += (now - a->hitTokAt_) * (8.0f / 1000.0f);
+  a->hitTokAt_ = now;
+  if (a->hitTokens_ > 3.0f) a->hitTokens_ = 3.0f;
+  if (a->hitTokens_ < 1.0f && s < 0.6f) return;
+  a->hitTokens_ -= 1.0f;
   a->synth_->triggerToy(kind, s);
   const Material m = toyKind(kind).material;
   const bool heavy = m == Material::Metal || m == Material::Stone || m == Material::Bell || m == Material::Glass;

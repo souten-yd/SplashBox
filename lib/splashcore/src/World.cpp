@@ -290,7 +290,7 @@ void World::toyWalls(Toy& t) {
     const float thr = 0.45f * cfg_.scale;
     if (impact > thr && t.hitCool <= 0) {
       if (listener_.toyHit) listener_.toyHit(listener_.ctx, t.kind, clampf((impact - thr) / (3.0f * cfg_.scale), 0, 1));
-      t.hitCool = 5;
+      t.hitCool = 12;
     }
   }
   // 転がり: 接点の滑り = 接線方向の速さ − ω r。摩擦で滑りを減らす（円板: 慣性 1/2 m r²）
@@ -338,8 +338,8 @@ void World::collideToys() {
         const float thr = 0.5f * cfg_.scale;
         if (-vrel > thr && listener_.toyHit) {
           const float st = clampf((-vrel - thr) / (3.0f * cfg_.scale), 0, 1);
-          if (A.hitCool <= 0) { listener_.toyHit(listener_.ctx, A.kind, st); A.hitCool = 5; }
-          if (B.hitCool <= 0) { listener_.toyHit(listener_.ctx, B.kind, st * 0.8f); B.hitCool = 5; }
+          if (A.hitCool <= 0) { listener_.toyHit(listener_.ctx, A.kind, st); A.hitCool = 12; }
+          if (B.hitCool <= 0) { listener_.toyHit(listener_.ctx, B.kind, st * 0.8f); B.hitCool = 12; }
         }
       }
     }

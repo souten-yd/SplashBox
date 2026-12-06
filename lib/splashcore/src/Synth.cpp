@@ -182,7 +182,7 @@ void Synth::handle(const Event& e) {
       const ToyKind& k = toyKind(e.kind);
       // 強くぶつかるほど少し高く・大きく
       float pm = 0.97f + 0.06f * e.vol;
-      startSpec(k.sound, 0.18f + 0.40f * e.vol, 1, pm);  // 12/06 利用者「少し下げて」で約 3dB 下げた
+      startSpec(k.sound, 0.10f + 0.32f * e.vol, 1, pm);  // 12/06「うるさい」でさらに下げた（弱い当たりは約 -5dB）  // 12/06 利用者「少し下げて」で約 3dB 下げた
       break;
     }
     case Ev::Bubble: startBubble(0.05f + 0.12f * e.vol, e.p); break;
