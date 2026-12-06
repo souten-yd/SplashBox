@@ -1,3 +1,4 @@
+#include "Mem.h"
 #include "OilSim.h"
 #include <math.h>
 #include <stdlib.h>
@@ -10,13 +11,6 @@ namespace sb {
 
 namespace {
 // 毎小刻み全体を読み書きするので、機器では内部 RAM を優先する（合わせて 20KB ほど。無ければ PSRAM）
-void* fastAlloc(size_t n) {
-#if defined(ESP_PLATFORM)
-  void* p = heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  if (p) return p;
-#endif
-  return malloc(n);
-}
 // 1/√x の近似（World.cpp と同じ。ESP32-S3 は sqrt と割り算が遅い）
 inline float rsqrtFast(float x) {
   union { float f; uint32_t i; } u;

@@ -129,6 +129,25 @@ static void testStopWatchButtons() {
   CHECK(r.app.world().limit() == (int)(1600 * 0.30f), "上限が設定どおりでない（%d）", r.app.world().limit());
 }
 
+// 音量はボタン 1 つでも下げられること（目的: 「変える」が上げるだけでも一周して小さくできる）。
+// 根拠: 2026-12-06 実機で「音を下げれない」。変えるが +1 だけで 10 で止まっていた。
+static void testVolumeCanGoDown() {
+  printf("[設定] 音量を下げられる\n");
+  Rig r(true);
+  r.run(5);
+  r.keyA = true; r.keyB = true; r.run(3); r.release(); r.run(2);   // 設定を開く
+  r.keyA = true; r.run(2); r.release(); r.run(1);                    // 次（音量）
+  const int v0 = r.app.settings().volume;
+  int minSeen = v0;
+  for (int i = 0; i < 11; ++i) {
+    r.keyB = true; r.run(2); r.release(); r.run(1);
+    if (r.app.settings().volume < minSeen) minSeen = r.app.settings().volume;
+  }
+  printf("  はじめ %d、B を 11 回で最小 %d、最後 %d\n", v0, minSeen, r.app.settings().volume);
+  CHECK(minSeen == 0, "B を押し続けても音量が 0 まで下がらない");
+  CHECK(r.app.settings().volume == v0, "11 回で一周しない");
+}
+
 static void testCoreS3Buttons() {
   printf("[CoreS3] 下の帯のボタン\n");
   Rig r(false);
@@ -741,6 +760,7 @@ static void benchRender() {
 
 int main() {
   testStopWatchButtons();
+  testVolumeCanGoDown();
   testCoreS3Buttons();
   testTouch();
   testGovernor();

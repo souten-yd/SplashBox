@@ -1,3 +1,4 @@
+#include "Mem.h"
 #include "World.h"
 #include <math.h>
 #include <stdlib.h>
@@ -12,13 +13,6 @@ namespace sb {
 
 namespace {
 // 物理の配列は毎小刻み何度も読み書きするので、機器では内部 RAM を優先する（大きな malloc は PSRAM へ行くことがあり遅い）
-void* fastAlloc(size_t n) {
-#if defined(ESP_PLATFORM)
-  void* p = heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  if (p) return p;
-#endif
-  return malloc(n);
-}
 inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 // 1/√x の近似（ニュートン 1 回で誤差 0.2% 以下）。ESP32-S3 は sqrt と割り算の命令が無く、ライブラリ呼び出しで重いため、
 // 毎小刻み何千回も通る所はこれと掛け算だけで済ませる（実機 0.1.0 で 1 粒 1 小刻み ~30µs、PC の約 100 倍だった）

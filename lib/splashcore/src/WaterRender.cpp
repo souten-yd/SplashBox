@@ -1,3 +1,4 @@
+#include "Mem.h"
 #include "WaterRender.h"
 #include <math.h>
 #include <stdlib.h>
@@ -10,13 +11,6 @@ namespace sb {
 
 namespace {
 // 毎フレーム全体を読み書きするので、機器では内部 RAM を優先する（合わせて 25〜30KB。無ければ PSRAM）
-void* fastAlloc(size_t n) {
-#if defined(ESP_PLATFORM)
-  void* p = heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  if (p) return p;
-#endif
-  return malloc(n);
-}
 
 // 濃さの単位: 粒 1 つの真ん中が kPeak。休んでいる水の中は kPeak の約 2.5 倍になる
 constexpr int kPeak = 240;

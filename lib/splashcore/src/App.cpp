@@ -396,7 +396,7 @@ void App::handleTouch(uint32_t now) {
     } else if (mode_ == Mode::Menu && quick) {
       if (tLastY_ < lay_.h * 0.33f) menuMove(-1);
       else if (tLastY_ > lay_.h * 0.67f) menuMove(+1);
-      else menuChange(+1);
+      else menuChange(tLastX_ < lay_.w / 2 ? -1 : +1);   // 真ん中の段: 左半分で下げる・右半分で上げる
     } else if (mode_ == Mode::CalibDown || mode_ == Mode::CalibRight) {
       calibCapture();
     }
@@ -747,14 +747,15 @@ void App::menuChange(int d) {
       oilSetDesign(set_.oilDesign, false);
       break;
     case ItOilAuto: set_.oilAuto ^= 1; break;
-    case ItVolume: { int v = set_.volume + d; set_.volume = (uint8_t)(v < 0 ? 0 : (v > 10 ? 10 : v)); break; }
+    // 段の項目は端で一周する（12/06 利用者「音を下げれない」: 変えるが +1 だけで 10 で止まり、下げる長押しは見えなかった）
+    case ItVolume: set_.volume = (uint8_t)((set_.volume + d + 11) % 11); break;
     case ItWaterSound: set_.waterSound ^= 1; break;
     case ItLimit: cyc(set_.limitMode, 5); break;
     case ItWaterAmount: cyc(set_.waterAmount, 3); break;
     case ItToyMax: cyc(set_.toyMax, 4); break;
     case ItGravity: cyc(set_.gravity, 4); break;
     case ItVibration: set_.vibration ^= 1; if (set_.vibration) pf_->vibrate(40); break;
-    case ItBrightness: { int v = set_.brightness + d; set_.brightness = (uint8_t)(v < 1 ? 1 : (v > 5 ? 5 : v)); break; }
+    case ItBrightness: set_.brightness = (uint8_t)((set_.brightness - 1 + d + 5) % 5 + 1); break;
     case ItSpawnOrder: set_.spawnOrder ^= 1; break;
     case ItShowNames: set_.showNames ^= 1; break;
     case ItShowStats: set_.showStats ^= 1; break;
