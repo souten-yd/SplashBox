@@ -185,12 +185,13 @@ host/run.sh --png    # ＋画面のプレビュー（host/build/*.view.png。文
 ```
 ~/.platformio/penv/bin/pio run -e m5stack-cores3              # CoreS3
 ~/.platformio/penv/bin/pio run -e m5stack-stopwatch-launcher  # StopWatch（ランチャー用）
-tools/make_release.sh 0.1.0                                    # out/ に配布物（splashbox-launcher.bin・manifest.json・splashbox-cores3.bin）
+tools/make_release.sh 0.1.0                                    # out/ に配布物（splashbox-launcher.bin・splashbox-cores3-launcher.bin・splashbox-cores3.bin・manifest.json）
 ```
 
 - **StopWatch**: `-t upload` しない（boot_app0 を 0xe000 へ書き nvs を壊す）。ランチャーから入れる。ControlDeck の目録
   （`backend/app/companion/apps.py` の `APPS`）に `splashbox` を足し、GitHub Release の `splashbox-launcher.bin` と `manifest.json` を
-  取り込む（ChaosWatch と同じ流れ）。起動の最初に `launcher::begin("splashbox", 版)`、30 秒動いたら `launcher::confirm()`。
+  取り込む（ChaosWatch と同じ流れ）。CoreS3 のランチャー用は `splashbox-cores3-launcher.bin`（manifest の `boards.cores3`）で、
+  ControlDeck は繋いだ機種の版だけをランチャーへ配る（単体用の `splashbox-cores3.bin` は取り込まない）。起動の最初に `launcher::begin("splashbox", 版)`、30 秒動いたら `launcher::confirm()`。
 - **CoreS3**: 出荷時の区画表のまま、空いている方の面へ書けば、もう 1 つの面のアプリ（コンパニオンなど）は残り、
   設定 ›「もとのアプリへ」で戻れる。
 

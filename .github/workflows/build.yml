@@ -53,3 +53,4 @@ jobs:
             out/splashbox-launcher.bin
             out/manifest.json
             out/splashbox-cores3.bin
+            out/splashbox-cores3-launcher.bin
