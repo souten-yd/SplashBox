@@ -9,6 +9,8 @@ FONT = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
 
 def main(d):
     for png in sorted(glob.glob(f"{d}/*.png")):
+        if png.endswith(".view.png"):
+            continue
         tsv = png[:-4] + ".texts.tsv"
         try:
             lines = open(tsv, encoding="utf-8").read().splitlines()

@@ -473,6 +473,8 @@ int World::addWater(float x, float y, int n, float spread) {
     rho_[i] = rho0_;
     ++added;
   }
+  // 写しを使っているときは、増えた粒を写しにも載せる（同じフレームの描画・しぶきの計算が、写しに無い粒を読まないように）
+  if (added && view_) publish();
   return added;
 }
 
@@ -518,6 +520,7 @@ void World::fillWater(int n) {
   }
   free(key);
   free(idx);
+  if (view_) publish();
 }
 
 void World::setLimit(int n) {

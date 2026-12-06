@@ -14,7 +14,9 @@
 
 #include "App.h"
 #include "Png.h"
+#include "Catalog.h"
 #include "SoftGfx.h"
+#include "ToyArt.h"
 
 using namespace sb;
 
@@ -51,6 +53,9 @@ struct Rig {
   uint32_t now = 1000;
   bool keyA = false, keyB = false;
   int tn = 0, tx = 0, ty = 0, tx2 = 0, ty2 = 0;
+  // 画面は 1 つを使い続ける（機器と同じ。おもちゃの絵の作り置きは画面の側に持つので、取り替えると絵が消える）
+  SoftGfx* gfx = nullptr;
+  ~Rig() { delete gfx; }
   explicit Rig(bool stopwatch) {
     if (stopwatch) {
       lay.w = lay.h = 466; lay.round = true; lay.scale = 466.0f / 240.0f; lay.fluidScale = 1.6f;
@@ -58,6 +63,7 @@ struct Rig {
     } else {
       lay.w = 320; lay.h = 240; lay.fluidScale = 1.15f; lay.capacity = 1400; lay.autoStart = 700;
     }
+    gfx = new SoftGfx(lay.w, lay.h);
     synth.init(32000);
     app.init(lay, &pf, &synth);
     app.setAccel(0, 1, 0);  // 下の辺が下（既定の軸の前提）
@@ -180,7 +186,7 @@ static void testDirty() {
   printf("[部分の描き直し]\n");
   for (int sw = 0; sw < 2; ++sw) {
     Rig r(sw == 1);
-    SoftGfx g(r.lay.w, r.lay.h);
+    SoftGfx& g = *r.gfx;
     for (int i = 0; i < 60; ++i) {
       r.frame();
       if (i % 7 == 0) { r.keyA = !r.lay.hasKeys ? false : true; if (!r.lay.hasKeys) r.zone(0); }
@@ -201,9 +207,113 @@ static void testDirty() {
   }
 }
 
+// 目的: 水と背景の塗り（WaterView::paint）が、頼まれた範囲の画素を「ちょうど 1 回ずつ」書くこと。
+// 根拠: 行ごとの区間で塗るので、区間の端の計算を間違えると、すき間（前の絵が残る）か重なり（PSRAM への無駄な書き込み）になる。
+//       丸い入れ物では円の外を書かない（丸い画面の外）。範囲の外は 1 画素も書かない。
+static void testPaintOnce() {
+  printf("[水と背景の塗り] 範囲の中をちょうど 1 回ずつ\n");
+  for (int sw = 0; sw < 2; ++sw) {
+    Rig r(sw == 1);
+    r.app.setAccel(-0.5f, 0.8f, 0.2f);
+    r.run(40);
+    const int W = r.lay.w, H = r.lay.h;
+    WaterView wv;
+    wv.init(W, H, r.lay.round, r.app.world().interactionRadius(), r.app.world().particleRadius());
+    wv.build(r.app.world(), -0.5f, 0.8f, 1234);
+    uint32_t seed = 99;
+    auto rnd = [&](int n) { seed = seed * 1664525u + 1013904223u; return (int)((seed >> 8) % (uint32_t)n); };
+    long bad = 0, outside = 0;
+    for (int t = 0; t < 40; ++t) {
+      Rect rg;
+      if (t == 0) { rg.x0 = rg.y0 = 0; rg.x1 = W - 1; rg.y1 = H - 1; }
+      else { rg.x0 = rnd(W); rg.y0 = rnd(H); rg.x1 = rg.x0 + rnd(W - rg.x0); rg.y1 = rg.y0 + rnd(H - rg.y0); }
+      SoftGfx g(W, H);
+      g.hits.assign((size_t)W * H, 0);
+      wv.invalidate();
+      wv.paint(g, rg);
+      const float cx = W * 0.5f, cy = H * 0.5f, R = W * 0.5f;
+      for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+          const int h = g.hits[(size_t)y * W + x];
+          const bool in = x >= rg.x0 && x <= rg.x1 && y >= rg.y0 && y <= rg.y1;
+          if (!in) { if (h) ++outside; continue; }
+          if (r.lay.round) {
+            // 円の縁から 3px 以上内側は必ず 1 回、3px 以上外側は 0 回（縁は帯の高さぶんの段がある）
+            const float d = sqrtf((x + 0.5f - cx) * (x + 0.5f - cx) + (y + 0.5f - cy) * (y + 0.5f - cy));
+            if (d < R - 3 && h != 1) ++bad;
+            if (d > R + 3 && h != 0) ++bad;
+            if (h > 1) ++bad;
+          } else if (h != 1) {
+            ++bad;
+          }
+        }
+    }
+    CHECK(bad == 0, "%s: 1 回でない画素が %ld", sw ? "StopWatch" : "CoreS3", bad);
+    CHECK(outside == 0, "%s: 範囲の外に %ld 画素書いた", sw ? "StopWatch" : "CoreS3", outside);
+  }
+}
+
+// 目的: 部分の描き直し（前回と今回を囲む四角・背景だけの行は飛ばす）が、毎フレーム全面を描き直した絵と同じになること。
+// 根拠: 背景に模様（グラデーション・星・月・丸い縁）を入れたので、「範囲の中だけ正しく描き直す」ことが崩れると
+//       前の絵のかけらが残る。同じ操作を 2 台に入れ、片方は毎回全面、片方は部分で描いて、画面の全画素を比べる。
+//       星のまたたきは、範囲の外の星を描き直さない作りなので止めて比べる（文字は PC では描かないので比べない）。
+static void testPartialEqualsFull() {
+  printf("[部分の描き直し = 全面の描き直し]\n");
+  for (int sw = 0; sw < 2; ++sw) {
+    Rig a(sw == 1), b(sw == 1);
+    a.app.setStarTwinkle(false);
+    b.app.setStarTwinkle(false);
+    long diff = 0;
+    int firstBad = -1;
+    for (int i = 0; i < 260; ++i) {
+      for (Rig* r : {&a, &b}) {
+        r->app.setAccel(i < 90 ? -0.2f : (i % 30 < 15 ? -1.2f : 1.2f), i > 200 ? 0.1f : 0.9f, 0.2f);  // 静か → 振る → 平ら
+        r->release();
+        if (i % 11 == 0 && i < 150) { if (r->lay.hasKeys) r->keyA = true; else r->zone(0); }           // おもちゃ
+        if (i == 160) { if (r->lay.hasKeys) r->keyB = true; else r->zone(2); }                          // 片付け
+        if (i > 170 && i < 185) { r->tn = 1; r->tx = r->lay.w / 2; r->ty = r->lay.h / 3; }              // 触ったまま＝水
+        r->frame();
+      }
+      b.app.requestFullRedraw();
+      a.app.render(*a.gfx);
+      b.app.render(*b.gfx);
+      const uint16_t* pa = a.gfx->pixels();
+      const uint16_t* pb = b.gfx->pixels();
+      long d = 0;
+      for (int k = 0; k < a.lay.w * a.lay.h; ++k) d += pa[k] != pb[k];
+      if (d && firstBad < 0) firstBad = i;
+      diff += d;
+    }
+    CHECK(diff == 0, "%s: 全面の絵と違う画素がのべ %ld（最初はフレーム %d）", sw ? "StopWatch" : "CoreS3", diff, firstBad);
+  }
+}
+
+// 目的: おもちゃの絵の作り置きを数フレームに分けて描いても、最後には全部の絵がそろい、途中でも描画が壊れないこと。
+// 根拠: StopWatch の大きな絵は 1 枚 20〜30ms かかるので、1 フレーム 5ms ずつ進める作りにした。PC の時計は進まないので、
+//       時計を読むたびに 2ms 進む機器のふりをして、分けて描く道を通す。
+static void testArtSlices() {
+  printf("[おもちゃの絵を分けて描く]\n");
+  Rig r(true);
+  r.pf.extraPhysUs = 4000;  // micros() を読むたびに 2ms 進む
+  r.run(5);
+  int busyFrames = 0;
+  for (int i = 0; i < 6; ++i) {
+    r.keyA = true; r.run(2); r.release(); r.run(1);
+    for (int k = 0; k < 40; ++k) {
+      r.frame();
+      r.app.render(*r.gfx);
+      if (r.app.artBusy()) ++busyFrames;
+    }
+  }
+  printf("  絵を描いている途中のフレーム: %d\n", busyFrames);
+  CHECK(busyFrames > 6, "分けて描く道を通っていない");
+  CHECK(!r.app.artBusy(), "絵がそろわない");
+}
+
 // ---- プレビュー ----------------------------------------------------------------------------
 static void savePreview(Rig& r, const char* name) {
-  SoftGfx g(r.lay.w, r.lay.h);
+  SoftGfx& g = *r.gfx;
+  g.texts.clear();
   r.app.requestFullRedraw();
   r.app.render(g);
   std::vector<uint8_t> rgb;
@@ -222,42 +332,186 @@ static void previews() {
   for (int sw = 0; sw < 2; ++sw) {
     const char* tag = sw ? "stopwatch" : "cores3";
     Rig r(sw == 1);
-    r.app.setAccel(-0.25f, 0.9f, 0.3f);  // 少し右へ傾けて持っている
-    r.run(60);
+    // 機器と同じように毎フレーム描く（泡・しぶき・絵の作り置きは描くたびに進む）
+    auto go = [&](int n) {
+      for (int i = 0; i < n; ++i) {
+        r.frame();
+        r.app.render(*r.gfx);
+      }
+    };
+    auto shot = [&](const char* what) {
+      char n[64];
+      snprintf(n, sizeof n, "%s_%s", tag, what);
+      savePreview(r, n);
+    };
+    auto pressA = [&]() {
+      if (r.lay.hasKeys) r.keyA = true; else r.zone(0);
+      go(2);
+      r.release();
+    };
+    r.app.setAccel(-0.12f, 0.95f, 0.3f);  // 少し右へ傾けて持っている
+    go(60);
     // おもちゃを 18 個（いろいろな種類）
     for (int i = 0; i < 18; ++i) {
-      if (r.lay.hasKeys) r.keyA = true; else r.zone(0);
-      r.run(2);
-      r.release();
-      r.run(6);
+      pressA();
+      go(6);
     }
-    r.run(90);
-    if (r.lay.hasKeys) r.keyA = true; else r.zone(0);
-    r.run(2); r.release(); r.run(8);  // 名前の表示が出ている所
-    char n[64];
-    snprintf(n, sizeof n, "%s_play", tag);
-    savePreview(r, n);
-    // 振る
-    for (int i = 0; i < 20; ++i) { r.app.setAccel(i % 2 ? 1.8f : -1.8f, 0.9f, 0.2f); r.run(3); }
-    snprintf(n, sizeof n, "%s_shake", tag);
-    savePreview(r, n);
-    // 設定
+    go(90);
+    pressA();
+    go(7);  // 出てきた所: 名前の札・きらきら・ぽんと膨らむ
+    shot("play");
+    // 帯の文字が消えたあと（CoreS3）・落ち着いた所
+    go(300);
+    shot("idle");
+    // 振る（大きく左右へ。波としぶきの出ている所で止める）
+    for (int i = 0; i < 5; ++i) {
+      r.app.setAccel(i % 2 ? 1.6f : -1.6f, 0.5f, 0.2f);
+      go(i == 4 ? 5 : 9);
+    }
+    shot("shake");
+    // 片付けの演出
     r.app.setAccel(0, 1, 0);
-    r.run(30);
+    go(40);
+    if (r.lay.hasKeys) r.keyB = true; else r.zone(2);
+    go(2);
+    r.release();
+    go(4);
+    shot("clear");
+    // 図鑑の順に 12 個（設定は触らず、種類を指定して世界へ直接入れる）
+    for (int i = 0; i < 12; ++i) {
+      r.app.world().spawnToy((i * 37 + 8) % kToyKinds, (i * 0.618f) - (int)(i * 0.618f), 0.5f);
+      go(5);
+    }
+    go(120);
+    shot("toys");
+    // 設定
+    go(30);
     r.keyA = r.keyB = r.lay.hasKeys;
     if (!r.lay.hasKeys) r.zones(0, 2);
-    r.run(3); r.release(); r.run(2);
-    snprintf(n, sizeof n, "%s_menu", tag);
-    savePreview(r, n);
+    go(3); r.release(); go(2);
+    shot("menu");
+    // あり／なしの項目（水の音）
+    if (r.lay.hasKeys) r.keyA = true; else r.zone(2);
+    go(2); r.release(); go(1);
+    shot("menu_toggle");
     // 傾き合わせ（設定の「傾きを合わせる」まで送って押す）
-    for (int i = 0; i < 11; ++i) {
+    for (int i = 0; i < (r.lay.hasVibration ? 10 : 9); ++i) {  // 振動の項目は StopWatch だけ
       if (r.lay.hasKeys) r.keyA = true; else r.zone(2);
-      r.run(2); r.release(); r.run(1);
+      go(2); r.release(); go(1);
     }
     if (r.lay.hasKeys) r.keyB = true; else r.zone(1);
-    r.run(2); r.release(); r.run(2);
-    snprintf(n, sizeof n, "%s_calib", tag);
-    savePreview(r, n);
+    go(2); r.release(); go(2);
+    shot("calib");
+  }
+}
+
+// ---- 図鑑（100 種の一覧）--------------------------------------------------------------------
+// 目的: 100 種が一目で見分けられるかを、機器と同じ画素（ToyArt の絵をそのまま）で確かめる。
+// 横が形 10、縦が素材 10。各ますの上半分は夜空の色、下半分は水の色（どちらの上でも読めるかを見る）。
+// zoom > 1 は確かめ用の拡大（最近傍。機器の絵は zoom = 1 の方）。
+static void toySheet(const char* name, float scale, int zoom) {
+  const int cell = (int)(14.4f * scale * 3.0f) + 8;
+  const int left = 46 / zoom + 2, top = 18 / zoom + 2;  // 名前の欄（拡大のあとで 46x18 px くらい）
+  const int W = left + cell * 10 + 2, H = top + cell * 10 + 2;
+  SoftGfx g(W, H);
+  g.fillRect(0, 0, W, H, rgb565(12, 12, 40));
+  for (int m = 0; m < 10; ++m)
+    for (int s = 0; s < 10; ++s) {
+      const int kind = m * 10 + s;
+      const float detail = toyArtDetail(scale);  // 機器と同じ: 細かく描いて、縮めて貼る
+      const float r = toyKind(kind).radius * scale * detail;
+      const int size = toyArtSize(r);
+      std::vector<uint16_t> px((size_t)size * size);
+      paintToyArt(kind, r, px.data(), size, 0, size, detail);
+      const int id = g.createImage(size, size, px.data());
+      const int x = left + s * cell, y = top + m * cell;
+      g.fillRect(x + 1, y + 1, cell - 2, cell / 2 - 1, rgb565(20, 14, 58));
+      g.fillRect(x + 1, y + cell / 2, cell - 2, cell / 2 - 1, rgb565(40, 130, 235));
+      g.drawImage(id, x + cell * 0.5f, y + cell * 0.5f, 0, 1 / detail, 1 / detail);
+    }
+  std::vector<uint8_t> rgb, big;
+  g.toRGB(rgb, false);
+  if (zoom > 1) {
+    big.resize((size_t)W * zoom * H * zoom * 3);
+    for (int y = 0; y < H * zoom; ++y)
+      for (int x = 0; x < W * zoom; ++x)
+        memcpy(&big[((size_t)y * W * zoom + x) * 3], &rgb[((size_t)(y / zoom) * W + x / zoom) * 3], 3);
+    writePng((std::string("host/build/") + name + ".png").c_str(), W * zoom, H * zoom, big);
+  } else {
+    writePng((std::string("host/build/") + name + ".png").c_str(), W, H, rgb);
+  }
+  // 名前（overlay_text.py が重ねる）: 上に形、左に素材
+  FILE* f = fopen((std::string("host/build/") + name + ".texts.tsv").c_str(), "w");
+  const unsigned col = rgb565(236, 240, 248);
+  for (int s = 0; s < 10; ++s)
+    fprintf(f, "%d\t%d\t%d\t%u\t%d\t%d\t%d\t%d\t%d\t%s\n", (left + s * cell + cell / 2) * zoom, top * zoom / 2, 12, col, 1, 0, 0,
+            W * zoom, H * zoom, shapeName((Shape)s));
+  for (int m = 0; m < 10; ++m)
+    fprintf(f, "%d\t%d\t%d\t%u\t%d\t%d\t%d\t%d\t%d\t%s\n", 3, (top + m * cell + cell / 2) * zoom, 12, col, 0, 0, 0, W * zoom, H * zoom,
+            materialName((Material)m));
+  fclose(f);
+}
+
+// 目的: 回したときの見え方（機器と同じ最近傍の回転）を確かめる。10 種を 8 つの角度で並べる
+static void toySpin(const char* name, float scale) {
+  const int cell = (int)(14.4f * scale * 3.0f) + 6;
+  const int W = cell * 8, H = cell * 10;
+  SoftGfx g(W, H);
+  g.fillRect(0, 0, W, H, rgb565(40, 130, 235));
+  for (int row = 0; row < 10; ++row) {
+    const int kind = row * 10 + (row * 3 + 8) % 10;  // 素材ごとに 1 つ、形は順にずらす
+    const float detail = toyArtDetail(scale);
+    const float r = toyKind(kind).radius * scale * detail;
+    const int size = toyArtSize(r);
+    std::vector<uint16_t> px((size_t)size * size);
+    paintToyArt(kind, r, px.data(), size, 0, size, detail);
+    const int id = g.createImage(size, size, px.data());
+    for (int a = 0; a < 8; ++a)
+      g.drawImage(id, a * cell + cell * 0.5f, row * cell + cell * 0.5f, a * 45.0f + 10.0f, 1 / detail, 1 / detail);
+  }
+  std::vector<uint8_t> rgb;
+  g.toRGB(rgb, false);
+  writePng((std::string("host/build/") + name + ".png").c_str(), W, H, rgb);
+}
+
+// ---- 描画の重さ ----------------------------------------------------------------------------
+// 目的: 描画の予算（CoreS3 10ms・StopWatch 12ms）に対して、1 フレームの呼び出しの数と画素の数を見積もる。
+// 根拠: 機器では呼び出し 1 回に 1〜2µs、PSRAM への書き込みは画素の数に比例する。PC の時間は版どうしの比を見るためだけ。
+#include <chrono>
+static void benchRender() {
+  printf("[描画の重さ] 粒 ~350・おもちゃ 20（実機の実測の条件）と、粒 自動の上限いっぱい・おもちゃ 20\n");
+  for (int sw = 0; sw < 2; ++sw) {
+    for (int heavy = 0; heavy < 2; ++heavy) {
+      Rig r(sw == 1);
+      r.app.setAccel(-0.25f, 0.9f, 0.3f);
+      r.app.world().clearWater();
+      r.app.world().fillWater(heavy ? r.app.world().limit() : 350);
+      r.run(30);
+      for (int i = 0; i < 20; ++i) {
+        if (r.lay.hasKeys) r.keyA = true; else r.zone(0);
+        r.run(2); r.release(); r.run(4);
+      }
+      SoftGfx& g = *r.gfx;
+      r.app.render(g);
+      g.statCalls = g.statPixels = 0;
+      g.texts.clear();
+      const int N = 300;
+      double us = 0;
+      long area = 0, spans = 0;
+      for (int i = 0; i < N; ++i) {
+        r.app.setAccel(i % 40 < 20 ? -0.6f : 0.6f, 0.8f, 0.2f);  // ゆっくり揺らし続ける
+        r.frame();
+        auto t0 = std::chrono::steady_clock::now();
+        r.app.render(g);
+        us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        const Rect& d = r.app.dirty();
+        if (!d.empty()) area += (long)(d.x1 - d.x0 + 1) * (d.y1 - d.y0 + 1);
+        spans += r.app.waterSpans();
+        g.texts.clear();
+      }
+      printf("  %-9s 粒 %4d: PC %.0f us/フレーム, 呼び出し %ld 回（うち水と背景の区間 %ld）, 画素 %ld, 描き直しの範囲 %ld 画素\n",
+             sw ? "StopWatch" : "CoreS3", r.app.world().count(), us / N, g.statCalls / N, spans / N, g.statPixels / N, area / N);
+    }
   }
 }
 
@@ -267,7 +521,17 @@ int main() {
   testTouch();
   testGovernor();
   testDirty();
+  testPaintOnce();
+  testPartialEqualsFull();
+  testArtSlices();
+  benchRender();
   previews();
+  toySheet("toys_sheet_cores3", 1.0f, 1);
+  toySheet("toys_sheet_cores3_x3", 1.0f, 3);
+  toySheet("toys_sheet_stopwatch", 466.0f / 240.0f, 1);
+  toySheet("toys_sheet_stopwatch_x2", 466.0f / 240.0f, 2);
+  toySpin("toys_spin_cores3", 1.0f);
+  toySpin("toys_spin_stopwatch", 466.0f / 240.0f);
   printf(g_fail ? "不合格 %d 件\n" : "合格\n", g_fail);
   return g_fail ? 1 : 0;
 }

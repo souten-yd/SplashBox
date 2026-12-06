@@ -17,8 +17,8 @@ namespace sb {
 class SoftGfx : public Gfx {
  public:
   SoftGfx(int w, int h) : w_(w), h_(h), px_(w * h, 0), cx1_(w - 1), cy1_(h - 1) {}
-  int width() const { return w_; }
-  int height() const { return h_; }
+  int width() const override { return w_; }
+  int height() const override { return h_; }
   const uint16_t* pixels() const { return px_.data(); }
 
   void setClip(int x, int y, int w, int h) { cx0_ = std::max(0, x); cy0_ = std::max(0, y); cx1_ = std::min(w_ - 1, x + w - 1); cy1_ = std::min(h_ - 1, y + h - 1); }
@@ -28,15 +28,23 @@ class SoftGfx : public Gfx {
     for (int y = cy0_; y <= cy1_; ++y) hline(cx0_, cx1_, y, c);
   }
   void drawPixel(int x, int y, uint16_t c) {
-    if (x >= cx0_ && x <= cx1_ && y >= cy0_ && y <= cy1_) px_[y * w_ + x] = c;
+    if (x >= cx0_ && x <= cx1_ && y >= cy0_ && y <= cy1_) {
+      px_[y * w_ + x] = c;
+      ++statPixels;
+      if (!hits.empty()) ++hits[y * w_ + x];
+    }
   }
   void hline(int x0, int x1, int y, uint16_t c) {
     if (y < cy0_ || y > cy1_) return;
     if (x0 > x1) std::swap(x0, x1);
     x0 = std::max(x0, cx0_); x1 = std::min(x1, cx1_);
+    if (x1 >= x0) statPixels += x1 - x0 + 1;
     for (int x = x0; x <= x1; ++x) px_[y * w_ + x] = c;
+    if (!hits.empty())
+      for (int x = x0; x <= x1; ++x) ++hits[y * w_ + x];
   }
   void drawLine(int x0, int y0, int x1, int y1, uint16_t c) {
+    ++statCalls;
     int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
     int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
     int err = dx + dy;
@@ -49,6 +57,7 @@ class SoftGfx : public Gfx {
     }
   }
   void fillRect(int x, int y, int w, int h, uint16_t c) {
+    ++statCalls;
     for (int j = y; j < y + h; ++j) hline(x, x + w - 1, j, c);
   }
   void drawRect(int x, int y, int w, int h, uint16_t c) {
@@ -57,6 +66,7 @@ class SoftGfx : public Gfx {
     for (int j = y; j < y + h; ++j) { drawPixel(x, j, c); drawPixel(x + w - 1, j, c); }
   }
   void fillRoundRect(int x, int y, int w, int h, int r, uint16_t c) {
+    ++statCalls;
     r = std::min(r, std::min(w, h) / 2);
     for (int j = 0; j < h; ++j) {
       int inset = 0;
@@ -90,6 +100,7 @@ class SoftGfx : public Gfx {
     }
   }
   void drawCircle(int cx, int cy, int r, uint16_t c) {
+    ++statCalls;
     int x = r, y = 0, err = 1 - r;
     while (x >= y) {
       drawPixel(cx + x, cy + y, c); drawPixel(cx + y, cy + x, c);
@@ -101,12 +112,14 @@ class SoftGfx : public Gfx {
     }
   }
   void fillCircle(int cx, int cy, int r, uint16_t c) {
+    ++statCalls;
     for (int dy = -r; dy <= r; ++dy) {
       int dx = (int)sqrtf((float)(r * r - dy * dy) + 0.5f);
       hline(cx - dx, cx + dx, cy + dy, c);
     }
   }
   void fillTriangle(int x0, int y0, int x1, int y1, int x2, int y2, uint16_t c) {
+    ++statCalls;
     if (y0 > y1) { std::swap(y0, y1); std::swap(x0, x1); }
     if (y1 > y2) { std::swap(y1, y2); std::swap(x1, x2); }
     if (y0 > y1) { std::swap(y0, y1); std::swap(x0, x1); }
@@ -120,6 +133,7 @@ class SoftGfx : public Gfx {
     }
   }
   void fillArc(int cx, int cy, int r0, int r1, float a0, float a1, uint16_t c) {
+    ++statCalls;
     int rin = std::min(r0, r1), rout = std::max(r0, r1);
     a0 = fmodf(a0, 360.f); if (a0 < 0) a0 += 360.f;
     a1 = fmodf(a1, 360.f); if (a1 < 0) a1 += 360.f;
@@ -136,6 +150,58 @@ class SoftGfx : public Gfx {
           if (rel > span) continue;
         }
         drawPixel(cx + dx, cy + dy, c);
+      }
+    }
+  }
+
+  // ---- 作り置きの画像（機器の M5Canvas + pushRotateZoom と同じ: 最近傍・透過色）----
+  int createImage(int w, int h, const uint16_t* px) override {
+    images_.push_back({w, h, std::vector<uint16_t>(px, px + (size_t)w * h)});
+    return (int)images_.size() - 1;
+  }
+  void drawImage(int id, float cx, float cy, float angleDeg, float zx, float zy) override {
+    if (id < 0 || id >= (int)images_.size() || zx <= 0 || zy <= 0) return;
+    ++statCalls;
+    const Image& im = images_[id];
+    const float a = angleDeg * 0.017453293f, c = cosf(a), s = sinf(a);
+    const float hw = im.w * 0.5f * zx, hh = im.h * 0.5f * zy;
+    const float ext = sqrtf(hw * hw + hh * hh) + 1;
+    const int x0 = std::max(cx0_, (int)floorf(cx - ext)), x1 = std::min(cx1_, (int)ceilf(cx + ext));
+    const int y0 = std::max(cy0_, (int)floorf(cy - ext)), y1 = std::min(cy1_, (int)ceilf(cy + ext));
+    // 行ごとに元の画像の座標を 16.16 の固定小数で進める（LovyanGFX の pushImageAffine と同じやり方）
+    const int stepX = (int)(c / zx * 65536.0f), stepY = (int)(-s / zy * 65536.0f);
+    for (int y = y0; y <= y1; ++y) {
+      const float dx = x0 + 0.5f - cx, dy = y + 0.5f - cy;
+      int fx = (int)(((dx * c + dy * s) / zx + im.w * 0.5f) * 65536.0f);
+      int fy = (int)(((-dx * s + dy * c) / zy + im.h * 0.5f) * 65536.0f);
+      // この行で画像の中に入る x の範囲だけを歩く（LovyanGFX も行ごとに左右の端を先に求める）
+      int ka = 0, kb = x1 - x0;
+      auto clipAxis = [&](int f0, int step, int size) {
+        const long long lim = (long long)size << 16;
+        if (step == 0) {
+          if (f0 < 0 || f0 >= lim) kb = -1;
+          return;
+        }
+        // 0 <= f0 + step*k < lim
+        double a = -(double)f0 / step, b = ((double)lim - 1 - f0) / step;
+        if (a > b) std::swap(a, b);
+        const int lo = (int)ceil(a - 1e-9), hi = (int)floor(b + 1e-9);
+        if (lo > ka) ka = lo;
+        if (hi < kb) kb = hi;
+      };
+      clipAxis(fx, stepX, im.w);
+      clipAxis(fy, stepY, im.h);
+      if (kb < ka) continue;
+      fx += stepX * ka;
+      fy += stepY * ka;
+      uint16_t* dst = &px_[y * w_ + x0 + ka];
+      for (int x = x0 + ka; x <= x0 + kb; ++x, fx += stepX, fy += stepY, ++dst) {
+        const int sx = fx >> 16, sy = fy >> 16;
+        if ((unsigned)sx >= (unsigned)im.w || (unsigned)sy >= (unsigned)im.h) continue;
+        const uint16_t v = im.px[(size_t)sy * im.w + sx];
+        if (v == kImageKey) continue;
+        *dst = v;
+        ++statPixels;
       }
     }
   }
@@ -166,11 +232,18 @@ class SoftGfx : public Gfx {
  public:
   struct Text { int x, y, px; uint16_t c; Align a; std::string s; int cx0, cy0, cx1, cy1; };
   std::vector<Text> texts;
+  // 重さの見積り用: 描画の呼び出しの数と、書いた画素の数（切り取りの後）
+  long statCalls = 0, statPixels = 0;
+  // 試験用: 画素ごとの書いた回数（w*h に resize すると数え始める）
+  std::vector<uint8_t> hits;
   void drawText(int x, int y, const char* s, int px, uint16_t c, Align a) override {
+    ++statCalls;
     texts.push_back({x, y, px, c, a, s, cx0_, cy0_, cx1_, cy1_});
   }
 
  private:
+  struct Image { int w, h; std::vector<uint16_t> px; };
+  std::vector<Image> images_;
   int w_, h_;
   std::vector<uint16_t> px_;
   int cx0_ = 0, cy0_ = 0, cx1_, cy1_;
