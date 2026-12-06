@@ -33,12 +33,17 @@ class DevicePlatform : public Platform {
  public:
   uint32_t micros() override { return (uint32_t)::micros(); }
   uint32_t random32() override { return esp_random(); }
+  // 物理のタスク（core 0）からも呼ばれるので、ここでは頼みを置くだけ。I2C の書き込みは画面のタスクの tick() で行う
   void vibrate(int ms) override {
     if (!board::kHasVibration) return;
-    M5.Power.setVibration(160);
-    vibOffAt_ = millis() + ms;
+    vibReqMs_ = ms;
   }
   void tick() {
+    if (vibReqMs_) {
+      M5.Power.setVibration(160);
+      vibOffAt_ = millis() + vibReqMs_;
+      vibReqMs_ = 0;
+    }
     if (vibOffAt_ && (int32_t)(millis() - vibOffAt_) >= 0) {
       M5.Power.setVibration(0);
       vibOffAt_ = 0;
@@ -91,6 +96,7 @@ class DevicePlatform : public Platform {
   }
 #endif
   uint32_t vibOffAt_ = 0;
+  volatile int vibReqMs_ = 0;
 };
 
 static Synth g_synth;
@@ -103,6 +109,22 @@ static int g_ox = 0, g_oy = 0;
 static bool g_dmaBusy = false;
 static uint32_t g_lastFrame = 0, g_nextLog = 0;
 static float g_frameMs = 33;
+static float g_ax = 0, g_ay = 0, g_az = 0;  // 傾きの軸を確かめる用（[stat] に出す）
+
+// ---- 物理のタスク（core 0）--------------------------------------------------------------
+// 画面のタスクが「今回の小刻みの数」を決めて起こし、物理はその間に描画・転送と並んで進む。
+// 世界を変える操作（おもちゃ・水を足す・片付け）は、物理が止まっている間（g_physDone を取った後）に画面のタスクでだけ行う。
+static TaskHandle_t g_physTask = nullptr;
+static SemaphoreHandle_t g_physDone = nullptr;
+static volatile int g_physSteps = 0;
+
+static void physicsTask(void*) {
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    g_app.runPhysics(g_physSteps);
+    xSemaphoreGive(g_physDone);
+  }
+}
 
 static void beginDisplay() {
   M5.Display.fillScreen(TFT_BLACK);
@@ -180,6 +202,16 @@ void setup() {
   Serial.printf("[boot] 水の粒の領域 %d、はじめ %d 粒、heap %u\n", board::kCapacity, g_app.world().count(),
                 (unsigned)ESP.getFreeHeap());
 
+  // 物理を別のコアへ（音のタスク 19・スピーカー 20 より低い 5。音が途切れないことを優先）
+  g_physDone = xSemaphoreCreateBinary();
+  if (g_app.world().enableView() && g_physDone &&
+      xTaskCreatePinnedToCore(physicsTask, "sb_phys", 6144, nullptr, 5, &g_physTask, 0) == pdPASS) {
+    g_app.setAsyncPhysics(true);
+    xSemaphoreGive(g_physDone);
+    Serial.println("[boot] 物理は core 0 のタスクで描画と並べて回す");
+  } else {
+    Serial.println("[boot] 物理のタスクを作れない。画面のタスクで回す");
+  }
   g_audio.begin(&g_synth, board::kSampleRate, board::kAudioBlock);
   g_lastFrame = millis();
   g_nextLog = g_lastFrame + 5000;
@@ -202,6 +234,11 @@ void loop() {
   g_frameMs = (float)(now - g_lastFrame);
   g_lastFrame = now;
 
+  // ---- 物理の前の回が終わるのを待つ（ここから下で世界を変えてよい）----
+  const uint32_t tw = micros();
+  if (g_physTask) xSemaphoreTake(g_physDone, portMAX_DELAY);
+  const uint32_t physWaitUs = micros() - tw;
+
   // ---- 入力 ----
   M5.update();
   g_pf.tick();
@@ -221,13 +258,21 @@ void loop() {
   }
   if (M5.Imu.isEnabled()) {
     float ax, ay, az;
-    if (M5.Imu.getAccel(&ax, &ay, &az)) g_app.setAccel(ax, ay, az);
+    if (M5.Imu.getAccel(&ax, &ay, &az)) {
+      g_app.setAccel(ax, ay, az);
+      g_ax = ax; g_ay = ay; g_az = az;
+    }
   }
 
-  // ---- 物理（CoreS3 は前のフレームの DMA と並べて動く）----
+  // ---- 進める（物理は別タスクなら小刻みの数を決めるだけ）----
   const uint32_t t0 = micros();
   g_app.update(now, g_frameMs);
   const uint32_t t1 = micros();
+  if (g_physTask) {
+    g_app.world().publish();  // 描画はこの写しを読む
+    g_physSteps = g_app.pendingSubsteps();
+    xTaskNotifyGive(g_physTask);
+  }
 
   // ---- 描く・送る ----
   waitPresent();
@@ -241,9 +286,9 @@ void loop() {
   if ((int32_t)(now - g_nextLog) >= 0) {
     g_nextLog = now + 5000;
     const Rect& d = g_app.dirty();
-    Serial.printf("[stat] %.1f fps, 水 %d/%d, 物理 %.1f ms (update %u us), 待ち %u us, 描く %u us, 範囲 %dx%d, 音 最大 %u us, heap %u\n",
-                  g_app.fps(), g_app.world().count(), g_app.world().limit(), g_app.physicsMs(), (unsigned)(t1 - t0),
+    Serial.printf("[stat] %.1f fps, 水 %d/%d, 物理 %.1f ms (物理待ち %u us, update %u us), 転送待ち %u us, 描く %u us, 範囲 %dx%d, 音 最大 %u us, heap %u, 加速度 %+.2f %+.2f %+.2f\n",
+                  g_app.fps(), g_app.world().count(), g_app.world().limit(), g_app.physicsMs(), (unsigned)physWaitUs, (unsigned)(t1 - t0),
                   (unsigned)(t2 - t1), (unsigned)(t3 - t2), d.empty() ? 0 : d.x1 - d.x0 + 1, d.empty() ? 0 : d.y1 - d.y0 + 1,
-                  (unsigned)g_audio.maxRenderUs(), (unsigned)ESP.getFreeHeap());
+                  (unsigned)g_audio.maxRenderUs(), (unsigned)ESP.getFreeHeap(), g_ax, g_ay, g_az);
   }
 }

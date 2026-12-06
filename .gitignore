@@ -1,3 +1,4 @@
 .pio/
 host/build/
 out/
+.claude/

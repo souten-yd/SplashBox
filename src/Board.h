@@ -27,7 +27,7 @@ constexpr int kW = 320, kH = 240;
 constexpr float kScale = 1.0f;
 constexpr float kFluidScale = 1.15f;
 constexpr int kCapacity = 1400;
-constexpr int kAutoStart = 700;
+constexpr int kAutoStart = 900;             // 物理は別のコア（実機 454 粒で 12.7ms、1 フレーム 28ms に対し余裕）
 constexpr bool kHasKeys = false;
 constexpr bool kHasVibration = false;
 constexpr bool kDrawDirect = false;         // 内部 RAM の画面の写しへ描き、DMA で送る（送る間に物理を計算する）

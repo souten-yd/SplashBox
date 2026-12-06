@@ -1,6 +1,6 @@
 // SplashBox - 効果音の合成（標本を持たず、その場で作る）。
 // 画面の側（UI のタスク）は trigger*() と setWater() を呼ぶだけ。音の側（音のタスク）は render() を呼ぶ。
-// 両者のあいだは 1 対 1 の環（ロック無し）と、volatile の水の量だけでつながる。
+// 両者のあいだは環（出す側どうしだけ短いスピンロック、音の側はロック無し）と、volatile の水の量だけでつながる。
 #pragma once
 #include <stdint.h>
 #include "Catalog.h"
@@ -66,6 +66,7 @@ class Synth {
   static constexpr int kRing = 64;
   Event ring_[kRing];
   volatile uint32_t head_ = 0, tail_ = 0;
+  volatile int pushLock_ = 0;   // 知らせを出す側が 2 つ（画面のタスクと物理のタスク）あるので、出す側だけ短く排他する
 
   volatile float waterTarget_ = 0;
   volatile float volume_ = 0.7f;

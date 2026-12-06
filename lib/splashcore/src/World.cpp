@@ -20,6 +20,14 @@ void* fastAlloc(size_t n) {
   return malloc(n);
 }
 inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+// 1/√x の近似（ニュートン 1 回で誤差 0.2% 以下）。ESP32-S3 は sqrt と割り算の命令が無く、ライブラリ呼び出しで重いため、
+// 毎小刻み何千回も通る所はこれと掛け算だけで済ませる（実機 0.1.0 で 1 粒 1 小刻み ~30µs、PC の約 100 倍だった）
+inline float rsqrtFast(float x) {
+  union { float f; uint32_t i; } u;
+  u.f = x;
+  u.i = 0x5f3759dfu - (u.i >> 1);
+  return u.f * (1.5f - 0.5f * x * u.f * u.f);
+}
 constexpr int kMaxNeighbors = 48;
 }  // namespace
 
@@ -68,7 +76,39 @@ void World::release() {
   cellStart_ = cellOf_ = sorted_ = nullptr;
   delete[] toys_;
   toys_ = nullptr;
+  free(vx0_); free(vy0_); free(vvx_); free(vvy_); free(vrho_);
+  vx0_ = vy0_ = vvx_ = vvy_ = vrho_ = nullptr;
+  delete[] vToys_;
+  vToys_ = nullptr;
+  view_ = false;
   cap_ = n_ = 0;
+}
+
+bool World::enableView() {
+  if (view_) return true;
+  // 写しは 1 フレームに 1 回読むだけなので普通の malloc（機器では大きいものは PSRAM へ行き、内部 RAM を空けておける）
+  const size_t fb = sizeof(float) * (size_t)cap_;
+  vx0_ = (float*)malloc(fb);
+  vy0_ = (float*)malloc(fb);
+  vvx_ = (float*)malloc(fb);
+  vvy_ = (float*)malloc(fb);
+  vrho_ = (float*)malloc(fb);
+  vToys_ = new Toy[toyCap_];
+  if (!vx0_ || !vy0_ || !vvx_ || !vvy_ || !vrho_ || !vToys_) return false;
+  view_ = true;
+  publish();
+  return true;
+}
+
+void World::publish() {
+  if (!view_) return;
+  const size_t b = sizeof(float) * (size_t)n_;
+  memcpy(vx0_, x_, b);
+  memcpy(vy0_, y_, b);
+  memcpy(vvx_, vx_, b);
+  memcpy(vvy_, vy_, b);
+  memcpy(vrho_, rho_, b);
+  for (int i = 0; i < toyCap_; ++i) vToys_[i] = toys_[i];
 }
 
 bool World::contain(float& x, float& y, float r, float& nx, float& ny) const {
@@ -79,11 +119,11 @@ bool World::contain(float& x, float& y, float r, float& nx, float& ny) const {
     float dx = x - cx, dy = y - cy;
     float d2 = dx * dx + dy * dy;
     if (d2 <= R * R) return false;
-    float d = sqrtf(d2);
-    nx = -dx / d;
-    ny = -dy / d;
-    x = cx + dx / d * R;
-    y = cy + dy / d * R;
+    const float id = rsqrtFast(d2);
+    nx = -dx * id;
+    ny = -dy * id;
+    x = cx + dx * id * R;
+    y = cy + dy * id * R;
     return true;
   }
   bool hit = false;
@@ -140,13 +180,12 @@ void World::relax() {
         const float dx = x_[j] - xi, dy = y_[j] - yi;
         const float r2 = dx * dx + dy * dy;
         if (r2 >= h2 || r2 < 1e-8f) continue;
-        const float r = sqrtf(r2);
-        const float q = 1.0f - r * invH;
+        const float ir = rsqrtFast(r2);
+        const float q = 1.0f - r2 * ir * invH;
         const float q2 = q * q;
         rho += q2;
         rhoN += q2 * q;
         if (m < kMaxNeighbors) {
-          const float ir = 1.0f / r;
           nb[m] = j;
           nq[m] = q;
           nux[m] = dx * ir;
@@ -203,10 +242,9 @@ void World::collideToysWater() {
         float dx = x_[j] - t.x, dy = y_[j] - t.y;
         float d2 = dx * dx + dy * dy;
         if (d2 >= R2) continue;
-        float d = sqrtf(d2);
-        float nx, ny;
-        if (d < 1e-4f) { nx = 0; ny = -1; d = 0; }
-        else { nx = dx / d; ny = dy / d; }
+        float d, nx, ny;
+        if (d2 < 1e-8f) { nx = 0; ny = -1; d = 0; }
+        else { const float id = rsqrtFast(d2); d = d2 * id; nx = dx * id; ny = dy * id; }
         const float pen = R - d;
         x_[j] += nx * pen * share;
         y_[j] += ny * pen * share;
@@ -381,8 +419,9 @@ void World::substep() {
       if (vn > slapThr) impact += vn - slapThr;
     }
     const float nvx = x_[i] - px_[i], nvy = y_[i] - py_[i];
-    const float before = sqrtf(vx_[i] * vx_[i] + vy_[i] * vy_[i]);
-    const float after = sqrtf(nvx * nvx + nvy * nvy);
+    const float b2 = vx_[i] * vx_[i] + vy_[i] * vy_[i], a2 = nvx * nvx + nvy * nvy;
+    const float before = b2 > 1e-12f ? b2 * rsqrtFast(b2) : 0.0f;
+    const float after = a2 > 1e-12f ? a2 * rsqrtFast(a2) : 0.0f;
     const float lost = before - after - 1.1f * gmag - 0.04f * h_;  // 止まっているときに重力で毎回失う分は除く
     if (lost > 0) impact += 0.5f * lost;
     speedSum += after;

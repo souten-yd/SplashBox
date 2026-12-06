@@ -70,6 +70,11 @@ class App {
 
   // ---- 進める・描く ----
   void update(uint32_t nowMs, float lastFrameMs);
+  // 物理を別のタスク（別のコア）で回すとき: update() は小刻みの数を決めるだけになり、
+  // 呼ぶ側が world().publish() のあと、別のタスクで runPhysics() を呼ぶ。描画は publish した写しを読む
+  void setAsyncPhysics(bool on) { async_ = on; }
+  int pendingSubsteps() const { return pending_; }
+  void runPhysics(int n);
   void render(Gfx& g);
   const Rect& dirty() const { return dirty_; }               // 直前の render で描き直した範囲
 
@@ -161,6 +166,8 @@ class App {
   uint32_t now_ = 0, lastUpdate_ = 0;
   float subAcc_ = 0;
   float fps_ = 0, frameEma_ = 33, physMs_ = 0;
+  bool async_ = false;
+  int pending_ = 0;
   uint32_t govNext_ = 0;
   int autoLimit_ = 650;
   bool full_ = false;            // 上限に達して水を足せない

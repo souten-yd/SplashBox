@@ -46,11 +46,15 @@ float Synth::noiseSample() { return rnd() * 2.0f - 1.0f; }
 
 // ---- 画面の側 -------------------------------------------------------------------------------
 void Synth::push(const Event& e) {
+  while (__atomic_exchange_n(&pushLock_, 1, __ATOMIC_ACQUIRE)) {
+  }
   uint32_t h = head_;
   uint32_t next = (h + 1) % kRing;
-  if (next == tail_) return;  // あふれたら捨てる（音が 1 つ欠けるだけ）
-  ring_[h] = e;
-  __atomic_store_n(&head_, next, __ATOMIC_RELEASE);
+  if (next != __atomic_load_n(&tail_, __ATOMIC_ACQUIRE)) {  // あふれたら捨てる（音が 1 つ欠けるだけ）
+    ring_[h] = e;
+    __atomic_store_n(&head_, next, __ATOMIC_RELEASE);
+  }
+  __atomic_store_n(&pushLock_, 0, __ATOMIC_RELEASE);
 }
 
 void Synth::triggerToy(int kind, float vol) { push({Ev::Toy, (uint8_t)kind, vol, 0}); }
@@ -183,7 +187,7 @@ void Synth::render(int16_t* out, int n) {
   uint32_t head = __atomic_load_n(&head_, __ATOMIC_ACQUIRE);
   while (tail_ != head) {
     handle(ring_[tail_]);
-    tail_ = (tail_ + 1) % kRing;
+    __atomic_store_n(&tail_, (tail_ + 1) % kRing, __ATOMIC_RELEASE);
   }
 
   const float vol = volume_;

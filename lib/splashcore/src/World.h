@@ -78,14 +78,16 @@ class World {
   int toyCount() const;
   int maxToys() const { return maxToys_; }
   void setMaxToys(int n);
-  const Toy* toys() const { return toys_; }
+  const Toy* toys() const { return view_ ? vToys_ : toys_; }
 
-  // 描画用
-  const float* xs() const { return x_; }
-  const float* ys() const { return y_; }
-  const float* vxs() const { return vx_; }
-  const float* vys() const { return vy_; }
-  const float* densities() const { return rho_; }  // 直近の密度（水面・しぶきほど小さい）
+  // 描画用。enableView() の後は publish() した時点の写しを返す（物理を別のコアで回している間も描ける）
+  const float* xs() const { return view_ ? vx0_ : x_; }
+  const float* ys() const { return view_ ? vy0_ : y_; }
+  const float* vxs() const { return view_ ? vvx_ : vx_; }
+  const float* vys() const { return view_ ? vvy_ : vy_; }
+  const float* densities() const { return view_ ? vrho_ : rho_; }  // 直近の密度（水面・しぶきほど小さい）
+  bool enableView();   // 写しの領域を作る（機器で物理を別タスクにするとき）
+  void publish();      // 今の状態を写しへ（物理が止まっている間に呼ぶ）
   float restDensity() const { return rho0_; }
   float particleRadius() const { return pr_; }
   float interactionRadius() const { return h_; }
@@ -127,6 +129,9 @@ class World {
   uint16_t* sorted_ = nullptr;      // 格子順の粒子番号
 
   Toy* toys_ = nullptr;
+  bool view_ = false;
+  float *vx0_ = nullptr, *vy0_ = nullptr, *vvx_ = nullptr, *vvy_ = nullptr, *vrho_ = nullptr;
+  Toy* vToys_ = nullptr;
   int maxToys_ = 0, toyCap_ = 0;
 
   WorldListener listener_;

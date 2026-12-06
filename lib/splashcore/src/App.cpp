@@ -404,6 +404,14 @@ void App::resetAll() {
   fullRedraw_ = true;
 }
 
+void App::runPhysics(int n) {
+  const uint32_t t0 = pf_->micros();
+  for (int i = 0; i < n; ++i) world_.substep();
+  const float ms = (pf_->micros() - t0) / 1000.0f;
+  physMs_ += (ms - physMs_) * 0.1f;
+  pending_ = 0;
+}
+
 void App::governor(uint32_t now, float frameMs) {
   if (frameMs > 0.5f && frameMs < 1000.0f) {
     frameEma_ += (frameMs - frameEma_) * 0.1f;
@@ -413,10 +421,12 @@ void App::governor(uint32_t now, float frameMs) {
   govNext_ = now + 1000;
   if (set_.limitMode != 0 || mode_ != Mode::Play) return;
   const float target = (float)lay_.targetFrameMs;
-  if (frameEma_ > target * 1.12f) {
+  // 物理を別のコアで回すときは、物理が 1 フレームの 85% を超えると追いつかなくなる（ゆっくりになる）ので、それも重さに数える
+  const float eff = async_ ? (frameEma_ > physMs_ / 0.85f ? frameEma_ : physMs_ / 0.85f) : frameEma_;
+  if (eff > target * 1.12f) {
     autoLimit_ = (int)(autoLimit_ * 0.92f);
     if (autoLimit_ < kMinAutoLimit) autoLimit_ = kMinAutoLimit;
-  } else if (frameEma_ < target * 0.85f && world_.count() >= autoLimit_ * 0.9f) {
+  } else if (eff < target * 0.85f && world_.count() >= autoLimit_ * 0.9f) {
     autoLimit_ = (int)(autoLimit_ * 1.05f) + 5;
     if (autoLimit_ > lay_.capacity) autoLimit_ = lay_.capacity;
   }
@@ -441,6 +451,13 @@ void App::update(uint32_t nowMs, float lastFrameMs) {
   }
   float gx, gy;
   mapTilt(ax_, ay_, gx, gy);
+  // 机に平らに置くと画面の面の重力が 0 になり、水が宙に浮いて広がるだけになる。
+  // 面の重力が弱いときは、画面の下向きを少し足して「横から見た箱」のままにする（実機 CoreS3 を机に置いて 0.02g だった）
+  {
+    const float g2 = gx * gx + gy * gy;
+    const float gl = g2 > 1e-6f ? sqrtf(g2) : 0.0f;
+    if (gl < 0.7f) gy += 0.7f - gl;
+  }
   gx_ = gx;
   gy_ = gy;
   world_.setGravity(gx, gy);
@@ -449,10 +466,8 @@ void App::update(uint32_t nowMs, float lastFrameMs) {
   int n = (int)subAcc_;
   if (n > 3) { n = 3; subAcc_ = 3; }
   subAcc_ -= n;
-  const uint32_t t0 = pf_->micros();
-  for (int i = 0; i < n; ++i) world_.substep();
-  const float ms = (pf_->micros() - t0) / 1000.0f;
-  physMs_ += (ms - physMs_) * 0.1f;
+  if (async_) pending_ = n;
+  else runPhysics(n);
   // 上限を下げたときは少しずつ消す
   const int over = world_.count() - world_.limit();
   if (over > 0) world_.trim(over / 20 + 1);
