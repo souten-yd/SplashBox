@@ -6,6 +6,8 @@
 //  3. 負荷の自動調整が「遅ければ上限を下げ、速ければ上げる」こと（流体の粒の数を機器に合わせる要件）。
 //  4. 部分の描き直しの範囲が画面の外へ出ないこと、メニューは全面を描くこと。
 //  5. 実際の画面（遊び・設定・傾き合わせ）を PNG で出す（文字は host/overlay_text.py で重ねる）。
+//  6. オイルタイマーへの切り替え（設定の保存と読み戻し・前の版の保存の読み替え・操作・水の世界が止まること）。
+//     オイルタイマーの物理と絵そのものは host/oil_test.cpp。
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -21,6 +23,8 @@
 using namespace sb;
 
 static int g_fail = 0;
+struct Rig;
+static void toggleMode(Rig& r);
 #define CHECK(cond, ...)            \
   do {                              \
     if (!(cond)) {                  \
@@ -40,7 +44,14 @@ class HostPlatform : public Platform {
   uint32_t micros() override { fakeUs += extraPhysUs / 2; return fakeUs; }
   uint32_t random32() override { seed = seed * 1664525u + 1013904223u; return seed >> 4; }
   void vibrate(int) override { ++vibrations; }
-  void saveSettings(const void*, int) override { ++saves; }
+  // 保存の入れ物（機器の NVS と同じく、大きさが合うときだけ読める）
+  std::vector<uint8_t> stored;
+  bool loadSettings(void* data, int n) override {
+    if ((int)stored.size() != n) return false;
+    memcpy(data, stored.data(), n);
+    return true;
+  }
+  void saveSettings(const void* d, int n) override { ++saves; stored.assign((const uint8_t*)d, (const uint8_t*)d + n); }
   const char* backLabel() override { return hasBack ? "ランチャーへ戻る" : nullptr; }
   void goBack() override { ++backs; }
 };
@@ -56,7 +67,8 @@ struct Rig {
   // 画面は 1 つを使い続ける（機器と同じ。おもちゃの絵の作り置きは画面の側に持つので、取り替えると絵が消える）
   SoftGfx* gfx = nullptr;
   ~Rig() { delete gfx; }
-  explicit Rig(bool stopwatch) {
+  explicit Rig(bool stopwatch, const std::vector<uint8_t>* saved = nullptr) {
+    if (saved) pf.stored = *saved;
     if (stopwatch) {
       lay.w = lay.h = 466; lay.round = true; lay.scale = 466.0f / 240.0f; lay.fluidScale = 1.6f;
       lay.capacity = 1600; lay.autoStart = 650; lay.hasKeys = true; lay.hasVibration = true;
@@ -105,7 +117,8 @@ static void testStopWatchButtons() {
   r.keyA = true; r.keyB = true; r.run(3); r.release(); r.run(2);
   CHECK(r.app.menuOpen(), "A+B で設定が開かない");
   CHECK(r.app.world().toyCount() == before, "同時押しでおもちゃが出た");
-  // 設定の中: A = 次、B = 変える。音量を変えて閉じると保存
+  // 設定の中: A = 次、B = 変える。値を変えて閉じると保存（0.3.0 から、いちばん上は「あそび」）
+  r.keyA = true; r.run(2); r.release(); r.run(1);  // 次（音量）
   r.keyA = true; r.run(2); r.release(); r.run(1);  // 次（水の音）
   r.keyA = true; r.run(2); r.release(); r.run(1);  // 次（水の粒の上限）
   r.keyB = true; r.run(2); r.release(); r.run(1);  // 変える: 自動 → 少
@@ -288,6 +301,179 @@ static void testPartialEqualsFull() {
   }
 }
 
+// 設定を開いて、いちばん上の「あそび」を切り替えて閉じる
+static void toggleMode(Rig& r) {
+  r.app.powerClick();            // 開く（電源キーの口。どちらの機種でも通る）
+  r.run(1);
+  if (r.lay.hasKeys) { r.keyB = true; r.run(2); r.release(); r.run(1); }
+  else { r.zone(1); r.run(2); r.release(); r.run(1); }
+  r.app.powerClick();
+  r.run(1);
+}
+
+// 目的: 設定のいちばん上で「オイルタイマー」へ切り替えられ、閉じると保存され、次の起動でオイルタイマーから始まること。
+//       0.2.x（版 2・16 バイト）の保存を読むと、前の設定はそのままで、足した項目は既定（水とおもちゃ）になること。
+//       オイルタイマーの間は水とおもちゃの世界が止まり、戻ると続きから動くこと。
+// 根拠: 設定の入れ物を 16 → 20 バイトに広げた。機器の読み込みは大きさが合わないと失敗するので、何もしないと
+//       更新したとたんに音量・傾きの向きなどが初期値へ戻る（傾き合わせをやり直すことになる）。
+static void testOilMode() {
+  printf("[あそびの切り替えと保存]\n");
+  for (int sw = 0; sw < 2; ++sw) {
+    const char* dev = sw ? "StopWatch" : "CoreS3";
+    std::vector<uint8_t> saved;
+    {
+      Rig r(sw == 1);
+      r.run(20);
+      CHECK(!r.app.oilOn() && r.app.settings().mode == 0, "%s: 既定がオイルタイマーになっている", dev);
+      const int water = r.app.world().count();
+      toggleMode(r);
+      CHECK(r.app.oilOn(), "%s: 設定のいちばん上でオイルタイマーにならない", dev);
+      CHECK(r.pf.saves == 1 && (int)r.pf.stored.size() == (int)sizeof(Settings), "%s: 閉じたときに保存しない", dev);
+      // オイルの間: しずくが動く・水の世界は止まっている
+      r.run(40);   // 絵が描き替わるまで（幕が下りる）
+      for (int i = 0; i < 40; ++i) { r.frame(); r.app.render(*r.gfx); }
+      const uint32_t oilSteps = r.app.oil().steps();
+      auto meanX = [&]() { double sx = 0; for (int i = 0; i < r.app.world().count(); ++i) sx += r.app.world().xs()[i]; return (float)(sx / r.app.world().count()); };
+      const float wx0 = meanX();
+      r.app.setAccel(0.9f, 0.4f, 0);   // 傾ける（水が動いていれば、粒が動く）
+      for (int i = 0; i < 30; ++i) { r.frame(); r.app.render(*r.gfx); }
+      CHECK(r.app.oil().steps() > oilSteps + 30, "%s: オイルが進まない", dev);
+      CHECK(r.app.world().count() == water && meanX() == wx0, "%s: オイルの間に水の世界が動いた", dev);
+      CHECK(r.app.pendingSubsteps() == 0, "%s: 同じコアで回しているのに小刻みが残っている", dev);
+      saved = r.pf.stored;
+      // 戻る: 水が続きから動く
+      toggleMode(r);
+      CHECK(!r.app.oilOn(), "%s: 水とおもちゃへ戻らない", dev);
+      r.run(30);
+      CHECK(r.app.world().count() == water && fabsf(meanX() - wx0) > 5.0f, "%s: 戻っても水が動かない", dev);
+    }
+    {  // 次の起動: 保存したとおりオイルタイマーから
+      Rig r(sw == 1, &saved);
+      CHECK(r.app.oilOn() && r.app.settings().mode == 1, "%s: 保存したあそびで始まらない", dev);
+    }
+    {  // 版 2 の保存（16 バイト）: 音量 3・傾きの向き 2・左右反転を覚えている
+      std::vector<uint8_t> v2 = {2, 3, 0, 2, 2, 3, 1, 1, 4, 1, 0, 1, 2, 1, 7, 0};
+      Rig r(sw == 1, &v2);
+      const Settings& s = r.app.settings();
+      CHECK(s.version == 3 && s.volume == 3 && s.waterSound == 0 && s.limitMode == 2 && s.brightness == 4 && s.tiltRot == 2 &&
+                s.tiltFlip == 1 && s.nextKind == 7,
+            "%s: 版 2 の設定が引き継がれない（音量 %d・向き %d）", dev, s.volume, s.tiltRot);
+      CHECK(s.mode == 0 && s.oilDesign == 0 && s.oilAuto == 1 && !r.app.oilOn(), "%s: 版 2 から読んだとき、足した項目が既定でない", dev);
+    }
+    {  // 知らない版・壊れた値は使わない
+      std::vector<uint8_t> bad(sizeof(Settings), 0xEE);
+      Rig r(sw == 1, &bad);
+      CHECK(r.app.settings().version == 3 && r.app.settings().volume == 6 && !r.app.oilOn(), "%s: 壊れた保存を読んだ", dev);
+    }
+  }
+}
+
+// 目的: オイルタイマーの操作が決めたとおりであること。StopWatch: A = 次の形（長押しで前）、B = ひっくり返す、A+B = 設定。
+//       CoreS3: 帯の左 = 前、中 = ひっくり返す、右 = 次、左と右の同時 = 設定。画面を触る・なぞると、しずくが動く。
+//       しずくが落ちきったら自動でひっくり返ること（設定で切れる）。水とおもちゃの操作（おもちゃが出る・水が出る）は起きないこと。
+// 根拠: 同じボタンを 2 つのあそびで使い分けているので、分かれ道を 1 つでも間違えると、オイルの間におもちゃが出たり、
+//       水の世界が変わったりする。実機に書けない間の唯一の確かめ。
+static void testOilControls() {
+  printf("[オイルタイマーの操作]\n");
+  for (int sw = 0; sw < 2; ++sw) {
+    const char* dev = sw ? "StopWatch" : "CoreS3";
+    Rig r(sw == 1);
+    r.run(5);
+    toggleMode(r);
+    auto settle = [&](int frames) { for (int i = 0; i < frames; ++i) { r.frame(); r.app.render(*r.gfx); } };
+    settle(60);
+    const int toys = r.app.world().toyCount(), water = r.app.world().count();
+    auto next = [&]() { if (sw) { r.keyA = true; r.run(2); } else { r.zone(2); r.run(2); } r.release(); r.run(2); };
+    auto prev = [&]() { if (sw) { r.keyA = true; r.run(25); } else { r.zone(0); r.run(2); } r.release(); r.run(2); };
+    auto flip = [&]() { if (sw) { r.keyB = true; r.run(2); } else { r.zone(1); r.run(2); } r.release(); r.run(2); };
+    CHECK(r.app.settings().oilDesign == 0, "%s: 最初の形が 0 でない", dev);
+    next();
+    CHECK(r.app.settings().oilDesign == 1 && r.app.oil().design() == 1, "%s: 次の形にならない（%d）", dev, r.app.settings().oilDesign);
+    next();
+    prev();
+    CHECK(r.app.settings().oilDesign == 1, "%s: 前の形に戻らない（%d）", dev, r.app.settings().oilDesign);
+    prev(); prev();
+    CHECK(r.app.settings().oilDesign == kOilDesigns - 1, "%s: 0 の前が最後の形にならない（%d）", dev, r.app.settings().oilDesign);
+    CHECK(r.app.oilSign() == 1, "%s: 形を替えた直後にひっくり返っている", dev);
+    flip();
+    CHECK(r.app.oilSign() == -1, "%s: ひっくり返らない", dev);
+    flip();
+    CHECK(r.app.oilSign() == 1, "%s: もう一度で戻らない", dev);
+    CHECK(r.app.world().toyCount() == toys && r.app.world().count() == water, "%s: オイルの間に、おもちゃ・水が出た", dev);
+    // 形をボタンで替えたら、少しして保存される（次の起動で同じ形）
+    const int saves = r.pf.saves;
+    r.run(150);
+    CHECK(r.pf.saves == saves + 1, "%s: 替えた形が保存されない（保存 %d 回）", dev, r.pf.saves - saves);
+    // 触る: つつくと近くのしずくが動く
+    next();   // 0 らせん … 上の部屋にしずくがたまっている
+    settle(60);
+    {
+      const OilSim& o = r.app.oil();
+      const float ux = o.xs()[10], uy = o.ys()[10];
+      const float unit = r.app.oilView().unit();
+      r.tn = 1; r.tx = (int)(r.lay.w * 0.5f + ux * unit); r.ty = (int)(r.lay.h * 0.5f + uy * unit) + 3;
+      r.run(2); r.release(); r.run(1);
+      float sp = 0;
+      for (int i = 0; i < o.count(); ++i) sp += fabsf(o.vxs()[i]) + fabsf(o.vys()[i]);
+      CHECK(sp > 3.0f, "%s: つついても、しずくが動かない（速さの合計 %.2f）", dev, sp);
+      CHECK(r.app.world().toyCount() == toys, "%s: オイルの画面を触ったら、おもちゃが出た", dev);
+    }
+    // 同時押し = 設定
+    if (sw) { r.keyA = true; r.keyB = true; } else r.zones(0, 2);
+    r.run(3); r.release(); r.run(2);
+    CHECK(r.app.menuOpen(), "%s: オイルの間、同時押しで設定が開かない", dev);
+    CHECK(r.app.settings().oilDesign == 0 && r.app.oilSign() == 1, "%s: 同時押しで形・向きが変わった", dev);
+    r.app.powerClick(); r.run(1);
+    // 落ちきったら自動でひっくり返す（早送り: 砂時計は 1 分ほどで落ちきる）
+    for (int k = 0; k < 4; ++k) next();   // 4 砂時計
+    CHECK(r.app.settings().oilDesign == 4, "%s: 砂時計にならない", dev);
+    int flips = 0, last = r.app.oilSign();
+    for (int i = 0; i < 4200 && flips < 2; ++i) {
+      r.frame();
+      if (i % 30 == 0) r.app.render(*r.gfx);   // 絵を描き替える（描き替わるまで、しずくは待つ）
+      if (r.app.oilSign() != last) { last = r.app.oilSign(); ++flips; }
+    }
+    CHECK(flips == 2, "%s: 落ちきっても自動でひっくり返らない（%d 回）", dev, flips);
+  }
+}
+
+// 目的: オイルタイマーの上に重ねるもの（形の名前の札・帯のボタン・負荷の表示）が出て消えたあと、跡が残らないこと。
+//       部分の描き直しの絵が、毎フレーム全部を描き直した絵と同じであること（App を通して）。
+// 根拠: オイルの絵は「変わった升だけ」塗り直す。札は 2 秒で消えるので、札のあった升を塗り直す合図（OilView::touch）を
+//       忘れると、札の跡が残り続ける。水の画面でも同じ種類の塗り残しがあった。
+static void testOilOverlayRedraw() {
+  printf("[オイル: 重ねたものの跡が残らない]\n");
+  for (int sw = 0; sw < 2; ++sw) {
+    Rig a(sw == 1), b(sw == 1);
+    toggleMode(a);
+    toggleMode(b);
+    long diff = 0;
+    int firstBad = -1;
+    for (int i = 0; i < 330; ++i) {
+      for (Rig* r : {&a, &b}) {
+        r->release();
+        if (i == 120 || i == 121) { if (r->lay.hasKeys) r->keyA = true; else r->zone(2); }   // 次の形（札が出る・絵が描き替わる）
+        if (i == 200 || i == 201) { if (r->lay.hasKeys) r->keyB = true; else r->zone(1); }   // ひっくり返す（短い札）
+        if (i > 240 && i < 260) { r->tn = 1; r->tx = r->lay.w / 2 + (i - 250) * 4; r->ty = r->lay.h / 3; }   // なぞる
+        r->frame();
+      }
+      b.app.requestFullRedraw();
+      a.app.render(*a.gfx);
+      b.app.render(*b.gfx);
+      const uint16_t* pa = a.gfx->pixels();
+      const uint16_t* pb = b.gfx->pixels();
+      long d = 0;
+      for (int k = 0; k < a.lay.w * a.lay.h; ++k) d += pa[k] != pb[k];
+      if (d && firstBad < 0) firstBad = i;
+      diff += d;
+      const Rect& dr = a.app.dirty();
+      CHECK(dr.empty() || (dr.x0 >= 0 && dr.y0 >= 0 && dr.x1 < a.lay.w && dr.y1 < a.lay.h), "描き直した範囲が画面の外");
+    }
+    CHECK(a.app.settings().oilDesign == 1, "形が替わっていない");
+    CHECK(diff == 0, "%s: 全面の絵と違う画素がのべ %ld（最初はフレーム %d）", sw ? "StopWatch" : "CoreS3", diff, firstBad);
+  }
+}
+
 // 目的: おもちゃの絵の作り置きを数フレームに分けて描いても、最後には全部の絵がそろい、途中でも描画が壊れないこと。
 // 根拠: StopWatch の大きな絵は 1 枚 20〜30ms かかるので、1 フレーム 5ms ずつ進める作りにした。PC の時計は進まないので、
 //       時計を読むたびに 2ms 進む機器のふりをして、分けて描く道を通す。
@@ -389,10 +575,12 @@ static void previews() {
     r.keyA = r.keyB = r.lay.hasKeys;
     if (!r.lay.hasKeys) r.zones(0, 2);
     go(3); r.release(); go(2);
-    shot("menu");
+    shot("menu");   // いちばん上 = あそび（水とおもちゃ／オイルタイマー）
     // あり／なしの項目（水の音）
-    if (r.lay.hasKeys) r.keyA = true; else r.zone(2);
-    go(2); r.release(); go(1);
+    for (int i = 0; i < 2; ++i) {
+      if (r.lay.hasKeys) r.keyA = true; else r.zone(2);
+      go(2); r.release(); go(1);
+    }
     shot("menu_toggle");
     // 傾き合わせ（設定の「傾きを合わせる」まで送って押す）
     for (int i = 0; i < (r.lay.hasVibration ? 10 : 9); ++i) {  // 振動の項目は StopWatch だけ
@@ -402,6 +590,42 @@ static void previews() {
     if (r.lay.hasKeys) r.keyB = true; else r.zone(1);
     go(2); r.release(); go(2);
     shot("calib");
+  }
+  // オイルタイマー: 切り替えた直後（形の名前の札）→ 流れている途中 → 次の形（CoreS3 は帯のボタンが出ている）→ ひっくり返したあと → 設定
+  for (int sw = 0; sw < 2; ++sw) {
+    const char* tag = sw ? "stopwatch" : "cores3";
+    Rig r(sw == 1);
+    auto go = [&](int n) {
+      for (int i = 0; i < n; ++i) {
+        r.frame();
+        r.app.render(*r.gfx);
+      }
+    };
+    auto shot = [&](const char* what) {
+      char n[64];
+      snprintf(n, sizeof n, "%s_%s", tag, what);
+      savePreview(r, n);
+    };
+    go(10);
+    toggleMode(r);
+    go(50);
+    shot("oil_start");
+    go(700);
+    shot("oil_play");
+    if (r.lay.hasKeys) r.keyA = true; else r.zone(2);
+    go(2); r.release();
+    go(60);
+    shot("oil_next");
+    go(500);
+    if (r.lay.hasKeys) r.keyB = true; else r.zone(1);   // ひっくり返す
+    go(2); r.release();
+    go(240);
+    shot("oil_flipped");
+    r.app.powerClick(); go(2);
+    shot("oil_menu");
+    if (r.lay.hasKeys) r.keyA = true; else r.zone(2);
+    go(2); r.release(); go(1);
+    shot("oil_menu_design");
   }
 }
 
@@ -523,6 +747,9 @@ int main() {
   testDirty();
   testPaintOnce();
   testPartialEqualsFull();
+  testOilMode();
+  testOilControls();
+  testOilOverlayRedraw();
   testArtSlices();
   benchRender();
   previews();

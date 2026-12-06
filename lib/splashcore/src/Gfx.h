@@ -54,6 +54,18 @@ class Gfx {
   virtual void drawImage(int id, float cx, float cy, float angleDeg, float zx, float zy) {
     (void)id; (void)cx; (void)cy; (void)angleDeg; (void)zx; (void)zy;
   }
+  // ---- 0.3.0（オイルタイマー）----
+  // 呼ぶ側が組み立てた画素（RGB565・w×h・すき間なく並んだもの）をそのまま置く。透過なし。範囲は画面の中に収まっていること。
+  // しずくと背景を 1 つの並びにまとめてから 1 回で出すのに使う。機器の版が無ければ、同じ色の続きごとに四角で塗る（遅い）
+  virtual void pushPixels(int x, int y, int w, int h, const uint16_t* px) {
+    for (int r = 0; r < h; ++r, px += w)
+      for (int a = 0; a < w;) {
+        int b = a + 1;
+        while (b < w && px[b] == px[a]) ++b;
+        fillRect(x + a, y + r, b - a, 1, px[a]);
+        a = b;
+      }
+  }
 };
 
 // 1 フレームで描き直した範囲（機器はここだけ画面へ送る）

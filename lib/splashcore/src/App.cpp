@@ -15,6 +15,9 @@ constexpr uint32_t kRainMs = 140;        // 長押しでおもちゃを降らせ
 constexpr uint32_t kPourMs = 50;         // 長押しで水を注ぐ間隔
 constexpr int kMinAutoLimit = 260;       // 自動でもこれより減らさない（水に見えなくなる）
 constexpr int kZoneH = 38;               // CoreS3 の下の帯の高さ
+// オイル: 粒の速さの平均 [単位/小刻み] がこれより小さいのが 4 秒続けば「落ちきった」。
+//   流れている間は 0.03〜0.3、落ちきると 0.000〜0.008（丸い器は底が丸いので、たまりが少し動き続ける）
+constexpr float kOilStill = 0.012f;
 
 const uint16_t kBg = rgb565(8, 12, 28);
 const uint16_t kRim = rgb565(28, 40, 72);
@@ -72,6 +75,10 @@ void appBubble(void* ctx, float s) {
   a->synth_->triggerBubble(s, (a->pf_->random32() & 1023) / 1023.0f);
 }
 
+// オイルタイマーの音（物理のタスクから呼ばれる。鳴らす回数は OilSim が絞っている）
+void appOilDrip(void* ctx, float vol, float pitch) { ((App*)ctx)->synth_->triggerDrip(vol, pitch); }
+void appOilTick(void* ctx, int kind, float vol) { ((App*)ctx)->synth_->triggerTick(kind, vol); }
+
 // ---- はじめ --------------------------------------------------------------------------------
 void App::init(const Layout& lay, Platform* pf, Synth* synth) {
   lay_ = lay;
@@ -100,7 +107,19 @@ void App::init(const Layout& lay, Platform* pf, Synth* synth) {
   }
 
   Settings loaded;
-  if (pf_->loadSettings(&loaded, sizeof(loaded)) && loaded.version == set_.version) set_ = loaded;
+  if (pf_->loadSettings(&loaded, sizeof(loaded)) && loaded.version == set_.version) {
+    set_ = loaded;
+  } else {
+    // 版 2（0.2.x）の保存: 先頭の 15 バイトは同じ並び。足した項目（あそび・オイルの形）は既定のまま
+    uint8_t old[kSettingsV2Bytes];
+    if (pf_->loadSettings(old, sizeof(old)) && old[0] == 2) {
+      const uint8_t ver = set_.version;
+      memcpy((void*)&set_, old, kSettingsV2Bytes - 1);
+      set_.version = ver;
+    }
+  }
+  set_.mode &= 1;
+  if (set_.oilDesign >= kOilDesigns) set_.oilDesign = 0;
   if (!lay_.hasVibration) set_.vibration = 0;
   autoLimit_ = lay.autoStart;
   applySettings();
@@ -108,6 +127,7 @@ void App::init(const Layout& lay, Platform* pf, Synth* synth) {
   world_.fillWater((int)(world_.limit() * kWaterAmount[set_.waterAmount % 3]));
   hintUntil_ = 8000;
   fullRedraw_ = true;
+  if (set_.mode == 1) applyMode();
 }
 
 int App::manualLimit() const {
@@ -122,6 +142,7 @@ void App::applySettings() {
   world_.setMaxToys(kToyMax[set_.toyMax & 3]);
   world_.setGravityStrength(kGravity[set_.gravity & 3]);
   world_.setLimit(manualLimit());
+  if (oil_.ok()) oil_.setGravityStrength(kGravity[set_.gravity & 3]);
   pf_->setBrightness(set_.brightness);
 }
 
@@ -245,6 +266,12 @@ void App::onTap(int b) {
     }
     return;
   }
+  if (oilOn()) {  // オイルタイマー: 形を替える・ひっくり返す
+    if (b == BB) oilFlip(true);
+    else if (lay_.hasKeys) oilNext(+1);
+    else oilNext(b == BA ? -1 : +1);
+    return;
+  }
   // 遊び
   if (b == BA) spawn(false, 0, 0);
   else if (lay_.hasKeys ? b == BB : b == BC) clearToys();
@@ -273,6 +300,10 @@ void App::onLong(int b) {
     return;
   }
   if (mode_ != Mode::Play) return;
+  if (oilOn()) {
+    if (lay_.hasKeys && b == BA) oilNext(-1);   // StopWatch: A の長押し = 前の形
+    return;
+  }
   if (b == BA) spawn(false, 0, 0);                       // 降らせ始め
   else if (lay_.hasKeys ? b == BB : b == BC) resetAll();  // 最初から
   else if (b == BB) onTap(BB);                            // 注ぎ始め
@@ -288,7 +319,7 @@ void App::onRepeat(int b, uint32_t now) {
     }
     return;
   }
-  if (mode_ != Mode::Play) return;
+  if (mode_ != Mode::Play || oilOn()) return;
   if (b == BA && now - k.lastRepeat >= kRainMs) {
     k.lastRepeat = now;
     spawn(false, 0, 0);
@@ -322,7 +353,16 @@ void App::handleTouch(uint32_t now) {
   if (present && tDown_) {
     const int dx = tx_ - tx0_, dy = ty_ - ty0_;
     const float moved = sqrtf((float)(dx * dx + dy * dy));
-    if (mode_ == Mode::Play) {
+    if (mode_ == Mode::Play && oilOn()) {
+      // オイルタイマー: なぞるとかき回す（水は出ない）
+      if (moved > 10 * s) tStir_ = true;
+      if (tStir_) {
+        const float iu = 1.0f / oilView_.unit();
+        oil_.stir(oilView_.toUnitX(tx_), oilView_.toUnitY(ty_), clampf((tx_ - tLastX_) * iu * 0.3f, -2.0f, 2.0f),
+                  clampf((ty_ - tLastY_) * iu * 0.3f, -2.0f, 2.0f), 26.0f);
+        oilStill_ = 0;
+      }
+    } else if (mode_ == Mode::Play) {
       if (!tPour_ && moved > 10 * s) tStir_ = true;
       if (tStir_) {
         // 指の動き（1 フレーム）を勢いにする
@@ -363,7 +403,14 @@ void App::handleTouch(uint32_t now) {
   }
 }
 
-void App::tapField(int x, int y) { spawn(true, (float)x, (float)y); }
+void App::tapField(int x, int y) {
+  if (oilOn()) {  // オイルタイマー: つつくと、しずくが指から逃げる
+    oil_.poke(oilView_.toUnitX(x), oilView_.toUnitY(y), 34.0f, 1.3f);
+    oilStill_ = 0;
+    return;
+  }
+  spawn(true, (float)x, (float)y);
+}
 
 // ---- 遊び ----------------------------------------------------------------------------------
 int App::nextKind() {
@@ -410,7 +457,11 @@ void App::resetAll() {
 
 void App::runPhysics(int n) {
   const uint32_t t0 = pf_->micros();
-  for (int i = 0; i < n; ++i) world_.substep();
+  if (physOil_) {
+    for (int i = 0; i < n; ++i) oil_.step();
+  } else {
+    for (int i = 0; i < n; ++i) world_.substep();
+  }
   const float ms = (pf_->micros() - t0) / 1000.0f;
   physMs_ += (ms - physMs_) * 0.1f;
   pending_ = 0;
@@ -423,7 +474,7 @@ void App::governor(uint32_t now, float frameMs) {
   }
   if (now < govNext_) return;
   govNext_ = now + 1000;
-  if (set_.limitMode != 0 || mode_ != Mode::Play) return;
+  if (set_.limitMode != 0 || mode_ != Mode::Play || oilOn()) return;   // オイルタイマーは粒の数が決まっている
   const float target = (float)lay_.targetFrameMs;
   // 物理を別のコアで回すときは、物理が 1 フレームの 85% を超えると追いつかなくなる（ゆっくりになる）ので、それも重さに数える
   const float eff = async_ ? (frameEma_ > physMs_ / 0.85f ? frameEma_ : physMs_ / 0.85f) : frameEma_;
@@ -464,6 +515,11 @@ void App::update(uint32_t nowMs, float lastFrameMs) {
   }
   gx_ = gx;
   gy_ = gy;
+  if (oilOn()) {  // オイルタイマーの間、水とおもちゃの世界は止めておく（戻ると続きから）
+    updateOil(dt);
+    return;
+  }
+  physOil_ = false;
   world_.setGravity(gx, gy);
 
   subAcc_ += dt * (60.0f / 1000.0f);
@@ -480,16 +536,172 @@ void App::update(uint32_t nowMs, float lastFrameMs) {
   synth_->setWater(clampf(world_.flow() * 1.3f, 0, 1));
 }
 
+// ---- オイルタイマー ------------------------------------------------------------------------
+// あそびを切り替える。オイルの器と絵は、初めて切り替えたときに用意する（StopWatch で約 0.6MB）。水とおもちゃへ戻るときは絵を返す
+void App::applyMode() {
+  if (set_.mode == 1) {
+    bool ok = oil_.ok() || oil_.init(lay_.round);
+    if (ok && !oilView_.ok()) {
+      // 器の中が 四角 = 308×228、丸 = 直径 301 単位。CoreS3 は 1 単位 = 1px、StopWatch は 1.5px
+      const float unit = lay_.round ? lay_.w / 310.67f : lay_.w / 320.0f;
+      ok = oilView_.init(lay_.w, lay_.h, lay_.round, unit, !lay_.hasKeys);
+    }
+    if (!ok) {  // メモリが足りない: 水とおもちゃのまま
+      oilView_.release();
+      set_.mode = 0;
+      toast("メモリが足りません", 2000);
+    } else {
+      OilListener L;
+      L.ctx = this;
+      L.drip = appOilDrip;
+      L.tick = appOilTick;
+      oil_.setListener(L);
+      oil_.setGravityStrength(kGravity[set_.gravity & 3]);
+      oilSetDesign(set_.oilDesign, true);
+    }
+  } else {
+    oilView_.release();
+  }
+  physOil_ = false;
+  pending_ = 0;
+  fullRedraw_ = true;
+  lastUpdate_ = 0;
+}
+
+// 形を替える。しずくは「上」（いまの重力の反対側）の部屋から始まる。絵は数フレームかけて上から描き替わる
+void App::oilSetDesign(int d, bool announce) {
+  d = ((d % kOilDesigns) + kOilDesigns) % kOilDesigns;
+  set_.oilDesign = (uint8_t)d;
+  oilSign_ = 1;
+  oilStill_ = 0;
+  oil_.setGravity(gx_, gy_);
+  oil_.setDesign(d, gy_ < 0);
+  oilView_.setDesign(&oil_, d);
+  if (announce) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%d %s", d + 1, oilDesign(d).name);
+    toast(buf, 2200);
+  }
+}
+
+void App::oilNext(int d) {
+  oilSetDesign(set_.oilDesign + d, true);
+  synth_->triggerUi(d > 0 ? 0 : 1);
+  oilSaveAt_ = now_ + 4000;   // 続けて替える間は保存しない（書き込みの回数を減らす）
+}
+
+// ひっくり返す: 重力の向きを逆にする（机に置いたままでも、手に持っていても、しずくが逆へ流れる）
+void App::oilFlip(bool byUser) {
+  oilSign_ = -oilSign_;
+  oilStill_ = 0;
+  if (byUser) {
+    synth_->triggerUi(0);
+    toast("くるっ", 600);
+  }
+}
+
+void App::updateOil(uint32_t dt) {
+  synth_->setWater(0);
+  oil_.setGravity(gx_ * oilSign_, gy_ * oilSign_);
+  subAcc_ += dt * (60.0f / 1000.0f);
+  int n = (int)subAcc_;
+  if (n > 3) { n = 3; subAcc_ = 3; }
+  subAcc_ -= n;
+  if (oilView_.building()) n = 0;   // 絵が描き替わるまで、しずくは待つ
+  frameSub_ = n;
+  // しずくが落ちきって止まったら、自動でひっくり返す（置いたままでも、ずっと動いている）
+  if (n > 0) {
+    if (oil_.activity() < kOilStill) oilStill_ += dt;
+    else oilStill_ = 0;
+    if (set_.oilAuto && oilStill_ > 4000) oilFlip(false);
+  }
+  if (oilSaveAt_ && now_ >= oilSaveAt_) {
+    pf_->saveSettings(&set_, sizeof(set_));
+    oilSaveAt_ = 0;
+  }
+  physOil_ = true;
+  if (async_) {   // 別のコアで回す: 直前までの状態を写してから、このフレームの分を頼む
+    oil_.publish();
+    pending_ = n;
+  } else {
+    runPhysics(n);
+    oil_.publish();
+  }
+}
+
+void App::renderOil(Gfx& g) {
+  const int W = lay_.w, H = lay_.h;
+  if (fullRedraw_) {
+    oilView_.invalidate();
+    fullRedraw_ = false;
+  }
+  if (oilView_.building()) {
+    // 背景を作る: 1 フレームに 6ms まで。速い機械でも 8 フレームはかけて、上から幕が下りるように見せる
+    const uint32_t t0 = pf_->micros();
+    const int maxRows = H / 8 + 1;
+    int rows = 0;
+    do {
+      oilView_.buildRows(4);
+      rows += 4;
+    } while (oilView_.building() && rows < maxRows && pf_->micros() - t0 < 6000);
+  }
+  // 上に重ねるもの（札・負荷の表示・帯のボタン）の範囲を知らせる（その升は、消えたあとも 1 回塗り直される）
+  Rect extra;
+  if (now_ < toastUntil_) {
+    int x, y, w, h, px;
+    toastRect(x, y, w, h, px);
+    Rect r;
+    r.x0 = x - 2; r.x1 = x + w + 2; r.y0 = y - (int)(10 * lay_.scale) - 2; r.y1 = y + h + 2;
+    extra.add(r);
+  }
+  if (set_.showStats) {
+    const int sy = lay_.round ? (int)(H * 0.82f) : H - (lay_.hasKeys ? 10 : kZoneH + 10);
+    Rect r;
+    r.x0 = lay_.round ? W / 2 - 170 : 0;
+    r.x1 = lay_.round ? W / 2 + 170 : W - 1;
+    r.y0 = sy - 16;
+    r.y1 = sy + 16;
+    extra.add(r);
+  }
+  const bool strip = !lay_.hasKeys && now_ < hintUntil_;   // 消えている間の場所の印は、背景に描き込んである
+  if (strip) {
+    Rect r;
+    r.x0 = 0; r.x1 = W - 1; r.y0 = H - kZoneH; r.y1 = H - 1;
+    extra.add(r);
+  }
+  extra.clamp(W, H);
+  if (!extra.empty()) oilView_.touch(extra);
+  oilView_.render(g, oilView_.building() ? nullptr : &oil_.frame());
+  g.clearClip();
+  drawHud(g);
+  if (strip) {
+    static const char* const kLabels[3] = {"まえ", "くるっ", "つぎ"};
+    drawButtons(g, kLabels, true, 2);
+  }
+  dirty_ = oilView_.dirty();
+  dirty_.add(extra);
+  dirty_.clamp(W, H);
+  prevBox_ = dirty_;
+}
+
 // ---- 設定 ----------------------------------------------------------------------------------
-void App::openMenu() {
+// 設定に並べる項目。普段使うものだけ: あそびに関係の無い項目は出さない
+void App::buildItems() {
+  const bool oil = set_.mode == 1;
   itemCount_ = 0;
   for (int i = 0; i < ItCount; ++i) {
     Item it = (Item)i;
-    if (it == ItVibration && !lay_.hasVibration) continue;
+    if (it == ItVibration && (!lay_.hasVibration || oil)) continue;
     if (it == ItBack && !pf_->backLabel()) continue;
+    if (oil && (it == ItWaterSound || it == ItLimit || it == ItWaterAmount || it == ItToyMax || it == ItSpawnOrder || it == ItShowNames)) continue;
+    if (!oil && (it == ItOilDesign || it == ItOilAuto)) continue;
     items_[itemCount_++] = it;
   }
   if (menuSel_ >= itemCount_) menuSel_ = 0;
+}
+
+void App::openMenu() {
+  buildItems();
   mode_ = Mode::Menu;
   resetArm_ = 0;
   synth_->triggerUi(2);
@@ -506,6 +718,12 @@ void App::closeMenu() {
   synth_->triggerUi(3);
   fullRedraw_ = true;
   lastUpdate_ = 0;
+  oilSaveAt_ = 0;
+  if (oilOn()) {  // いまの形の名前をもう一度見せる
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%d %s", set_.oilDesign + 1, oilDesign(set_.oilDesign).name);
+    toast(buf, 1600);
+  }
 }
 
 void App::menuMove(int d) {
@@ -518,6 +736,17 @@ void App::menuChange(int d) {
   const Item it = items_[menuSel_];
   auto cyc = [d](uint8_t& v, int n) { v = (uint8_t)((v + d + n) % n); };
   switch (it) {
+    case ItMode:
+      set_.mode ^= 1;
+      applyMode();
+      buildItems();
+      menuSel_ = 0;   // 「あそび」はいちばん上
+      break;
+    case ItOilDesign:
+      cyc(set_.oilDesign, kOilDesigns);
+      oilSetDesign(set_.oilDesign, false);
+      break;
+    case ItOilAuto: set_.oilAuto ^= 1; break;
     case ItVolume: { int v = set_.volume + d; set_.volume = (uint8_t)(v < 0 ? 0 : (v > 10 ? 10 : v)); break; }
     case ItWaterSound: set_.waterSound ^= 1; break;
     case ItLimit: cyc(set_.limitMode, 5); break;
@@ -540,8 +769,15 @@ void App::menuChange(int d) {
       {
         Settings def;
         def.vibration = lay_.hasVibration ? 1 : 0;
+        const bool modeChanged = set_.mode != def.mode;
         set_ = def;
         resetArm_ = 0;
+        if (modeChanged) {  // あそびも初期値（水とおもちゃ）へ。並べる項目が変わるので、同じ項目を選び直す
+          applyMode();
+          buildItems();
+          for (int i = 0; i < itemCount_; ++i)
+            if (items_[i] == ItReset) menuSel_ = i;
+        }
       }
       break;
     case ItBack:
@@ -559,6 +795,9 @@ void App::menuChange(int d) {
 void App::itemText(Item it, char* l, int ln, char* v, int vn) const {
   v[0] = 0;
   switch (it) {
+    case ItMode: snprintf(l, ln, "あそび"); snprintf(v, vn, "%s", set_.mode ? "オイルタイマー" : "水とおもちゃ"); break;
+    case ItOilDesign: snprintf(l, ln, "オイルの形"); snprintf(v, vn, "%s", oilDesign(set_.oilDesign).name); break;
+    case ItOilAuto: snprintf(l, ln, "自動でひっくり返す"); snprintf(v, vn, "%s", set_.oilAuto ? "あり" : "なし"); break;
     case ItVolume: snprintf(l, ln, "音量"); snprintf(v, vn, "%d", set_.volume); break;
     case ItWaterSound: snprintf(l, ln, "水の音"); snprintf(v, vn, "%s", set_.waterSound ? "あり" : "なし"); break;
     case ItLimit:
@@ -878,6 +1117,11 @@ void App::render(Gfx& g) {
     return;
   }
 
+  if (oilOn()) {
+    renderOil(g);
+    return;
+  }
+
   artWork(g);
   water_.build(world_, gx_, gy_, now_);
   stepBubbles();
@@ -976,7 +1220,7 @@ void App::render(Gfx& g) {
   drawHud(g);
   if (!lay_.hasKeys) {
     static const char* const kLabels[3] = {"おもちゃ", "水", "片付け"};
-    drawButtons(g, kLabels, now_ < hintUntil_, false);
+    drawButtons(g, kLabels, now_ < hintUntil_, 0);
   }
   g.clearClip();
 }
@@ -1117,7 +1361,8 @@ void App::drawHud(Gfx& g) {
   }
   if (set_.showStats) {
     char buf[64];
-    snprintf(buf, sizeof(buf), "水 %d/%d  %.0ffps  物理 %.1fms", world_.count(), world_.limit(), fps_, physMs_);
+    if (oilOn()) snprintf(buf, sizeof(buf), "オイル %d  %.0ffps  物理 %.1fms", oil_.count(), fps_, physMs_);
+    else snprintf(buf, sizeof(buf), "水 %d/%d  %.0ffps  物理 %.1fms", world_.count(), world_.limit(), fps_, physMs_);
     const int y = lay_.round ? (int)(H * 0.82f) : H - (lay_.hasKeys ? 10 : kZoneH + 10);
     const int px = lay_.round ? 22 : 12;
     g.drawText(W / 2 + 1, y + 1, buf, px, kInk, Align::Center);
@@ -1126,7 +1371,8 @@ void App::drawHud(Gfx& g) {
 }
 
 // CoreS3 の下の帯の 3 つのボタン（あめ玉の形。押すと沈む）。show = false のときは場所の印だけ
-void App::drawButtons(Gfx& g, const char* const labels[3], bool show, bool menu) {
+void App::drawButtons(Gfx& g, const char* const labels[3], bool show, int style) {
+  const bool menu = style == 1;
   const int W = lay_.w, H = lay_.h;
   for (int i = 0; i < 3; ++i) {
     const int cx = W * (2 * i + 1) / 6;
@@ -1144,6 +1390,18 @@ void App::drawButtons(Gfx& g, const char* const labels[3], bool show, bool menu)
       if (i == 0) g.fillTriangle(ix - 6, iy + 4, ix + 6, iy + 4, ix, iy - 6, kInk);
       else if (i == 2) g.fillTriangle(ix - 6, iy - 4, ix + 6, iy - 4, ix, iy + 6, kInk);
       g.drawText(i == 1 ? cx : cx + 8, iy + 1, labels[i], 14, kInk, Align::Center);
+      continue;
+    }
+    if (style == 2) {  // オイルタイマー: 前の形・ひっくり返す・次の形
+      if (i == 0) g.fillTriangle(ix + 5, iy - 7, ix + 5, iy + 7, ix - 6, iy, kInk);
+      else if (i == 2) g.fillTriangle(ix - 5, iy - 7, ix - 5, iy + 7, ix + 6, iy, kInk);
+      else {  // 上下の矢印（ひっくり返す）
+        g.fillTriangle(ix - 7, iy - 1, ix - 1, iy - 1, ix - 4, iy - 8, kInk);
+        g.fillRect(ix - 5, iy - 1, 3, 7, kInk);
+        g.fillTriangle(ix + 1, iy + 1, ix + 7, iy + 1, ix + 4, iy + 8, kInk);
+        g.fillRect(ix + 3, iy - 6, 3, 7, kInk);
+      }
+      g.drawText(cx + 10, iy + 1, labels[i], 14, kInk, Align::Center);
       continue;
     }
     if (i == 0) {
@@ -1200,6 +1458,8 @@ void App::drawMenu(Gfx& g) {
     int level = -1, levels = 0, toggle = -1;
     switch (it) {
       case ItVolume: level = set_.volume; levels = 10; break;
+      case ItOilDesign: level = set_.oilDesign + 1; levels = kOilDesigns; break;
+      case ItOilAuto: toggle = set_.oilAuto; break;
       case ItWaterAmount: level = set_.waterAmount % 3 + 1; levels = 3; break;
       case ItToyMax: level = (set_.toyMax & 3) + 1; levels = 4; break;
       case ItGravity: level = (set_.gravity & 3) + 1; levels = 4; break;
@@ -1233,7 +1493,7 @@ void App::drawMenu(Gfx& g) {
     g.drawText(W / 2, (int)(H * 0.87f), "A 次へ・B 変える・A+B 閉じる", (int)(13 * s), kDim, Align::Center);
   } else {
     static const char* const kLabels[3] = {"前", "変える", "次"};
-    drawButtons(g, kLabels, true, true);
+    drawButtons(g, kLabels, true, 1);
   }
 }
 

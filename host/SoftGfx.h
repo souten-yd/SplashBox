@@ -206,6 +206,22 @@ class SoftGfx : public Gfx {
     }
   }
 
+  // 組み立て済みの画素をそのまま置く（機器の pushImage と同じ。切り取りの範囲は守る）
+  void pushPixels(int x, int y, int w, int h, const uint16_t* px) override {
+    ++statCalls;
+    for (int r = 0; r < h; ++r) {
+      const int yy = y + r;
+      if (yy < cy0_ || yy > cy1_) continue;
+      for (int k = 0; k < w; ++k) {
+        const int xx = x + k;
+        if (xx < cx0_ || xx > cx1_) continue;
+        px_[yy * w_ + xx] = px[(size_t)r * w + k];
+        ++statPixels;
+        if (!hits.empty()) ++hits[yy * w_ + xx];
+      }
+    }
+  }
+
   // Write RGB888 with the round panel mask applied (outside = dark bezel).
   void toRGB(std::vector<uint8_t>& out, bool roundMask = true) const {
     out.resize((size_t)w_ * h_ * 3);

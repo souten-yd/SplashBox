@@ -63,6 +63,8 @@ void Synth::triggerSplash(float vol) { push({Ev::Splash, 0, vol, 0}); }
 void Synth::triggerSpawn(int kind) { push({Ev::Spawn, (uint8_t)kind, 1.0f, 0}); }
 void Synth::triggerClear() { push({Ev::Clear, 0, 1.0f, 0}); }
 void Synth::triggerUi(int tone) { push({Ev::Ui, (uint8_t)tone, 1.0f, 0}); }
+void Synth::triggerDrip(float vol, float pitch01) { push({Ev::Drip, 0, vol, pitch01}); }
+void Synth::triggerTick(int kind, float vol) { push({Ev::Tick, (uint8_t)kind, vol, 0}); }
 
 int Synth::activeVoices() const {
   int n = 0;
@@ -138,6 +140,26 @@ void Synth::startBubble(float vol, float size01) {
   v->attackLen = sr_ * 3 / 1000;
 }
 
+// オイルタイマーのしずく: 泡の音（van den Doel 2005）と同じ式で、粘る液の大きめのしずくに合わせて低く（350〜1250Hz）、
+//  少し長く（減衰を 0.6 倍）、立ち上がりを 5ms にして丸くする。水の「ぷちっ」より「ぽちゃ・ぽこ」に聞こえる
+void Synth::startDrip(float vol, float pitch01) {
+  Voice* v = alloc(0);
+  if (!v) return;
+  *v = Voice();
+  v->on = true;
+  v->prio = 0;
+  v->wave = Wave::Bubble;
+  const float p = pitch01 < 0 ? 0 : (pitch01 > 1 ? 1 : pitch01);
+  const float f = 350.0f + p * 850.0f + rnd() * 50.0f;
+  const float d = 0.6f * (0.043f * f + 0.0014f * f * sqrtf(f));
+  v->inc = f * invSr_;
+  v->incMul = expf(0.14f * d * invSr_);
+  v->peak = vol;
+  v->amp = vol;
+  v->ampMul = expf(-d * invSr_);
+  v->attackLen = sr_ * 5 / 1000;
+}
+
 void Synth::startNoiseBurst(float vol, float decay, float cutoff, float sweep) {
   Voice* v = alloc(1);
   if (!v) return;
@@ -179,6 +201,18 @@ void Synth::handle(const Event& e) {
       break;
     }
     case Ev::Clear: startNoiseBurst(0.45f, 0.35f, 0.08f, 6.0f); break;
+    // オイルタイマーの音は、水の泡（0.05〜0.17）より小さく（12/06「パチパチがでかい」に合わせる）
+    case Ev::Drip: startDrip(0.03f + 0.07f * e.vol, e.p); break;
+    case Ev::Tick: {
+      if (e.kind == 0) {  // 水車: 小さな木の「カタ」
+        SoundSpec s = {Wave::Sine, 950.0f + 250.0f * rnd(), 0.7f, 0.012f, 0, 0, 0, 0, 0, 0};
+        startSpec(s, 0.02f + 0.04f * e.vol, 0, 1.0f);
+      } else {            // シーソー: 「カコン」
+        SoundSpec s = {Wave::Sine, 520.0f, 0.75f, 0.045f, 0, 0, 0, 0, 0, 0};
+        startSpec(s, 0.06f + 0.08f * e.vol, 0, 1.0f);
+      }
+      break;
+    }
     case Ev::Ui: {
       static const float kUi[4] = {1200.0f, 900.0f, 1600.0f, 600.0f};
       SoundSpec s = {Wave::Sine, kUi[e.kind & 3], 1.0f, 0.03f, 0, 0, 0, 0, 0, 0};

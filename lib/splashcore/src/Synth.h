@@ -20,6 +20,9 @@ class Synth {
   void triggerSpawn(int kind);                    // 出てきたときの「ぽん」
   void triggerClear();                            // 片付けの「しゅわっ」
   void triggerUi(int tone);                       // 設定の操作音
+  // オイルタイマー（0.3.0）。どれも小さな音
+  void triggerDrip(float vol, float pitch01);     // しずくが落ちて着いた「ぽちゃ・ぷつ」（pitch01 が小さいほど低い「ぽこ」）
+  void triggerTick(int kind, float vol);          // 0 = 水車の「カタ」、1 = シーソーの「カコン」
   // 水の動き: flow = 流れの強さ 0..1（さらさら〜じゃばじゃば）
   void setWater(float flow) { waterTarget_ = flow < 0 ? 0 : (flow > 1 ? 1 : flow); }
   void setVolume(float v01) { volume_ = v01 < 0 ? 0 : (v01 > 1 ? 1 : v01); }
@@ -33,7 +36,7 @@ class Synth {
   int sampleRate() const { return sr_; }
 
  private:
-  enum class Ev : uint8_t { Toy, Bubble, Splash, Spawn, Clear, Ui };
+  enum class Ev : uint8_t { Toy, Bubble, Splash, Spawn, Clear, Ui, Drip, Tick };
   struct Event { Ev type; uint8_t kind; float vol; float p; };
 
   struct Voice {
@@ -55,6 +58,7 @@ class Synth {
   Voice* alloc(uint8_t prio);
   void startSpec(const SoundSpec& s, float vol, uint8_t prio, float pitchMul);
   void startBubble(float vol, float size01);
+  void startDrip(float vol, float pitch01);
   void startNoiseBurst(float vol, float decay, float cutoff, float sweep);
   float rnd();                               // 0..1
   float noiseSample();                       // -1..1

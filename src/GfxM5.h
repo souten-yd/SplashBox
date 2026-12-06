@@ -62,6 +62,11 @@ class GfxM5 : public Gfx {
     images_[id]->pushRotateZoom(d_, cx + ox_, cy + oy_, angleDeg, zx, zy, kImageKey);
   }
 
+  // オイルタイマー: 背景としずくを組み立てた並びを 1 回で置く（透過なし）
+  void pushPixels(int x, int y, int w, int h, const uint16_t* px) override {
+    d_->pushImage(x + ox_, y + oy_, w, h, (const lgfx::rgb565_t*)px);
+  }
+
  private:
   lgfx::LovyanGFX* d_ = nullptr;
   std::vector<M5Canvas*> images_;

@@ -5,11 +5,17 @@
 //   CoreS3   : 画面の下の帯を 3 つに分ける。左 A = おもちゃ、中 B = 水（長押しで注ぎ続ける）、右 C = 片付け
 //              （長押しで最初から）、左と右を同時 = 設定。電源キーの 1 回押しも設定
 //   画面（両方）: 軽く触る = その場所におもちゃ、触ったまま = 指から水、なぞる = かき混ぜる
+//   オイルタイマー（設定のいちばん上「あそび」で切り替える。0.3.0）:
+//     StopWatch: A = 次の形（長押しで前の形）、B = ひっくり返す、A+B = 設定
+//     CoreS3   : 左 = 前の形、中 = ひっくり返す、右 = 次の形、左と右を同時・電源キー = 設定
+//     画面: 触る = しずくをつつく、なぞる = かき回す
 //   設定の中: A/上 = 前、C/下（StopWatch は A）= 次、B/中 = 変える、同時押し = 閉じる。画面の上・中・下を触っても同じ
 #pragma once
 #include <stdint.h>
 #include "Catalog.h"
 #include "Gfx.h"
+#include "OilRender.h"
+#include "OilSim.h"
 #include "Synth.h"
 #include "WaterRender.h"
 #include "World.h"
@@ -41,8 +47,9 @@ class Platform {
   virtual void goBack() {}
 };
 
+// 保存する設定。版 2（0.2.x・16 バイト）の続きに、遊びの切り替えを足したのが版 3。版 2 の保存は読み替える（App::init）
 struct Settings {
-  uint8_t version = 2;
+  uint8_t version = 3;
   uint8_t volume = 6;          // 0..10
   uint8_t waterSound = 1;
   uint8_t limitMode = 0;       // 0 自動, 1 少, 2 中, 3 多, 4 最大
@@ -57,8 +64,13 @@ struct Settings {
   uint8_t tiltRot = 0;         // 0..3（90 度ずつ）
   uint8_t tiltFlip = 0;
   uint8_t nextKind = 0;        // 順番のときの次
-  uint8_t pad = 0;
+  // ---- 版 3 で足した（版 2 ではここは空きの 1 バイトだった）----
+  uint8_t mode = 0;            // あそび: 0 水とおもちゃ, 1 オイルタイマー
+  uint8_t oilDesign = 0;       // オイルタイマーの形 0..9
+  uint8_t oilAuto = 1;         // しずくが落ちきったら、自動でひっくり返す
+  uint8_t pad[2] = {0, 0};
 };
+constexpr int kSettingsV2Bytes = 16;   // 版 2 の保存の大きさ（先頭の 15 バイトは版 3 と同じ並び）
 
 class App {
  public:
@@ -90,6 +102,10 @@ class App {
   float physicsMs() const { return physMs_; }
   void requestFullRedraw() { fullRedraw_ = true; menuSig_ = 0; }
   int waterSpans() const { return water_.lastSpans; }       // 直前の render で水と背景に使った区間の数
+  bool oilOn() const { return set_.mode == 1 && oil_.ok() && oilView_.ok(); }   // オイルタイマーで遊んでいる
+  OilSim& oil() { return oil_; }
+  const OilView& oilView() const { return oilView_; }
+  int oilSign() const { return oilSign_; }                   // +1 = そのまま、-1 = ひっくり返している
 
  private:
   enum class Mode : uint8_t { Play, Menu, CalibDown, CalibRight };
@@ -122,8 +138,18 @@ class App {
   void applySettings();
   void toast(const char* s, uint32_t ms);
 
+  // オイルタイマー
+  void applyMode();                           // あそびの切り替え（器と絵を用意する・片付ける）
+  void oilSetDesign(int d, bool announce);
+  void oilNext(int d);
+  void oilFlip(bool byUser);
+  void updateOil(uint32_t dt);
+  void renderOil(Gfx& g);
+  void buildItems();
+
   // 設定
   enum Item : uint8_t {
+    ItMode, ItOilDesign, ItOilAuto,
     ItVolume, ItWaterSound, ItLimit, ItWaterAmount, ItToyMax, ItGravity, ItVibration, ItBrightness,
     ItSpawnOrder, ItShowNames, ItShowStats, ItCalib, ItTiltRot, ItTiltFlip, ItReset, ItBack, ItClose, ItCount
   };
@@ -148,7 +174,7 @@ class App {
   void drawSpray(Gfx& g);
   void drawFx(Gfx& g);
   void drawHud(Gfx& g);
-  void drawButtons(Gfx& g, const char* const labels[3], bool show, bool menu);
+  void drawButtons(Gfx& g, const char* const labels[3], bool show, int style);   // style: 0 = 水とおもちゃ、1 = 設定、2 = オイル
   void drawMenu(Gfx& g);
   void drawCalib(Gfx& g);
   void toastRect(int& x, int& y, int& w, int& h, int& px) const;
@@ -217,6 +243,14 @@ class App {
   uint32_t lastVib_ = 0;
   int lastHitKind_ = -1;
 
+  // オイルタイマー
+  OilSim oil_;
+  OilView oilView_;
+  int oilSign_ = 1;                // 重力に掛ける向き（ひっくり返すと -1）
+  uint32_t oilStill_ = 0;          // しずくが止まってからの時間 [ms]
+  uint32_t oilSaveAt_ = 0;         // 形をボタンで替えたあと、少し待って保存する時刻（0 = 無し）
+  bool physOil_ = false;           // runPhysics が回すのは、オイルか（update が決める）
+
   // 設定の画面
   int menuSel_ = 0;
   Item items_[ItCount];
@@ -227,6 +261,8 @@ class App {
   friend void appToyHit(void*, int, float);
   friend void appSplash(void*, float);
   friend void appBubble(void*, float);
+  friend void appOilDrip(void*, float, float);
+  friend void appOilTick(void*, int, float);
 };
 
 }  // namespace sb
