@@ -49,7 +49,7 @@ class Platform {
 
 // 保存する設定。版 2（0.2.x・16 バイト）の続きに、遊びの切り替えを足したのが版 3。版 2 の保存は読み替える（App::init）
 struct Settings {
-  uint8_t version = 3;
+  uint8_t version = 4;   // 4: StopWatch の IMU を本体で補正した（版 3 までの傾きの向きは StopWatch では捨てる）
   uint8_t volume = 6;          // 0..10
   uint8_t waterSound = 1;
   uint8_t limitMode = 0;       // 0 自動, 1 少, 2 中, 3 多, 4 最大

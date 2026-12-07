@@ -118,6 +118,13 @@ void App::init(const Layout& lay, Platform* pf, Synth* synth) {
   Settings loaded;
   if (pf_->loadSettings(&loaded, sizeof(loaded)) && loaded.version == set_.version) {
     set_ = loaded;
+  } else if (pf_->loadSettings(&loaded, sizeof(loaded)) && loaded.version == 3) {
+    // 版 3: 並びは同じ。StopWatch は本体が IMU の向きを補正するようになったので、手で合わせた傾きの向きを戻す
+    const uint8_t ver = set_.version;
+    set_ = loaded;
+    set_.version = ver;
+    if (lay.round) { set_.tiltRot = 0; set_.tiltFlip = 0; }
+    settingsDirty_ = true;
   } else {
     // 版 2（0.2.x）の保存: 先頭の 15 バイトは同じ並び。足した項目（あそび・オイルの形）は既定のまま
     uint8_t old[kSettingsV2Bytes];
@@ -125,6 +132,8 @@ void App::init(const Layout& lay, Platform* pf, Synth* synth) {
       const uint8_t ver = set_.version;
       memcpy((void*)&set_, old, kSettingsV2Bytes - 1);
       set_.version = ver;
+      if (lay.round) { set_.tiltRot = 0; set_.tiltFlip = 0; }   // 版 3 と同じ（StopWatch は本体で補正）
+      settingsDirty_ = true;
     }
   }
   set_.mode &= 1;
