@@ -186,6 +186,9 @@ void setup() {
   M5.begin(cfg);
 #if defined(SB_BOARD_STOPWATCH)
   M5.Power.M5pm1.setLedEnLevel(false);  // 電源の横の緑のライトを消す（コンパニオン・ChaosWatch と同じ）
+  // StopWatch の IMU は画面に対して 90 度ずれて付いている（実測 2026-12-07: 12 時を上で x=-0.92、3 時を上で y=+0.92）。
+  // CoreS3 と同じ「x=画面の右・y=画面の上・z=手前」にそろえる（M5BootLoader docs/app-guide.md 2 章）
+  M5.Imu.setAxisOrder(m5::IMU_Class::axis_y_pos, m5::IMU_Class::axis_x_neg, m5::IMU_Class::axis_z_pos);
 #endif
   Serial.printf("\n%s %s (%s)\n", board::kName, SB_VERSION, board::kRound ? "StopWatch" : "CoreS3");
   Serial.printf("[boot] heap %u, psram %u, imu %s, touch %s\n", (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram(),
