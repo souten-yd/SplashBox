@@ -374,15 +374,23 @@ static void testOilMode() {
       std::vector<uint8_t> v2 = {2, 3, 0, 2, 2, 3, 1, 1, 4, 1, 0, 1, 2, 1, 7, 0};
       Rig r(sw == 1, &v2);
       const Settings& s = r.app.settings();
-      CHECK(s.version == 3 && s.volume == 3 && s.waterSound == 0 && s.limitMode == 2 && s.brightness == 4 && s.tiltRot == 2 &&
-                s.tiltFlip == 1 && s.nextKind == 7,
+      CHECK(s.version == 4 && s.volume == 3 && s.waterSound == 0 && s.limitMode == 2 && s.brightness == 4 &&
+                s.tiltRot == (sw == 1 ? 0 : 2) && s.tiltFlip == (sw == 1 ? 0 : 1) && s.nextKind == 7,
             "%s: 版 2 の設定が引き継がれない（音量 %d・向き %d）", dev, s.volume, s.tiltRot);
       CHECK(s.mode == 0 && s.oilDesign == 0 && s.oilAuto == 1 && !r.app.oilOn(), "%s: 版 2 から読んだとき、足した項目が既定でない", dev);
+    }
+    {  // 版 3 の保存: StopWatch は本体が IMU を補正するようになったので、手で合わせた傾きの向きを戻す（CoreS3 は残す）
+      Settings v3s; v3s.version = 3; v3s.volume = 5; v3s.tiltRot = 3; v3s.tiltFlip = 1;
+      std::vector<uint8_t> v3((const uint8_t*)&v3s, (const uint8_t*)&v3s + sizeof(v3s));
+      Rig r(sw == 1, &v3);
+      const Settings& s = r.app.settings();
+      CHECK(s.version == 4 && s.volume == 5 && s.tiltRot == (sw == 1 ? 0 : 3) && s.tiltFlip == (sw == 1 ? 0 : 1),
+            "%s: 版 3 の設定の引き継ぎが違う（音量 %d・向き %d・反転 %d）", dev, s.volume, s.tiltRot, s.tiltFlip);
     }
     {  // 知らない版・壊れた値は使わない
       std::vector<uint8_t> bad(sizeof(Settings), 0xEE);
       Rig r(sw == 1, &bad);
-      CHECK(r.app.settings().version == 3 && r.app.settings().volume == 6 && !r.app.oilOn(), "%s: 壊れた保存を読んだ", dev);
+      CHECK(r.app.settings().version == 4 && r.app.settings().volume == 6 && !r.app.oilOn(), "%s: 壊れた保存を読んだ", dev);
     }
   }
 }
